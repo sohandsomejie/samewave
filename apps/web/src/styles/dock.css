@@ -129,6 +129,12 @@
   color: var(--warning);
 }
 
+.dock-btn.is-sharing {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .dock-divider {
   width: 1px;
   height: 22px;

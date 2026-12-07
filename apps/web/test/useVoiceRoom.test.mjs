@@ -440,3 +440,162 @@ test('支持单人音量调节、本地静音、耳麦静音（Deafen）及通�
   room.leave();
   assert.equal(track2.stop.mock.callCount(), 1);
 });
+
+test('支持接收历史聊天记录、发送消息与接收实时聊天广播', async (t) => {
+  const track = { enabled: true, onended: null, stop: t.mock.fn() };
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+  const request = t.mock.fn(async () => stream);
+  const { room, sentMessages, socket } = mountRoom(t, request);
+
+  // 未加入前不可发送
+  assert.equal(room.sendChatMessage('你好'), false);
+
+  assert.equal(await room.join('老铁', true), true);
+  assert.equal(room.sendChatMessage('  开黑房间号 8888  '), true);
+  assert.deepEqual(sentMessages.at(-1), {
+    type: 'chat',
+    text: '开黑房间号 8888',
+  });
+
+  socket().receive({
+    type: 'chat',
+    message: {
+      id: 'm1',
+      senderId: 'self',
+      senderName: '老铁',
+      text: '开黑房间号 8888',
+      sentAt: Date.now(),
+    },
+  });
+  assert.equal(room.chatMessages.value.length, 1);
+  assert.equal(room.chatMessages.value[0].text, '开黑房间号 8888');
+  room.leave();
+});
+
+test('屏幕共享仅向主动观看的成员推流并限制码率，停止观看与停止共享不影响语音', async (t) => {
+  const micTrack = {
+    kind: 'audio',
+    enabled: true,
+    onended: null,
+    stop: t.mock.fn(),
+  };
+  const screenVideoTrack = {
+    kind: 'video',
+    enabled: true,
+    onended: null,
+    applyConstraints: t.mock.fn(async () => {}),
+    stop: t.mock.fn(),
+  };
+  const getUserMedia = t.mock.fn(async () => ({
+    getTracks: () => [micTrack],
+    getAudioTracks: () => [micTrack],
+  }));
+  const getDisplayMedia = t.mock.fn(async () => ({
+    getTracks: () => [screenVideoTrack],
+    getVideoTracks: () => [screenVideoTrack],
+    getAudioTracks: () => [],
+  }));
+
+  const addedTracks = [];
+  const removedSenders = [];
+  const appliedParams = [];
+  class FakePeerConnection {
+    connectionState = 'connected';
+    signalingState = 'stable';
+    addTrack(track) {
+      const sender = {
+        track,
+        getParameters: () => ({ encodings: [{}] }),
+        setParameters: async (params) => {
+          appliedParams.push(params);
+        },
+      };
+      addedTracks.push(track);
+      return sender;
+    }
+    removeTrack(sender) {
+      removedSenders.push(sender);
+    }
+    close() {}
+  }
+  class FakeAudio {
+    autoplay = true;
+    srcObject = null;
+    volume = 1;
+    muted = false;
+    pause() {}
+    play() {
+      return Promise.resolve();
+    }
+  }
+
+  const { room, sentMessages, socket } = mountRoom(t, getUserMedia, {
+    otherMembers: [
+      { id: 'peer-1', nickname: '好友A', muted: false, speaking: false },
+    ],
+    RTCPeerConnection: FakePeerConnection,
+    Audio: FakeAudio,
+  });
+  globalThis.navigator.mediaDevices.getDisplayMedia = getDisplayMedia;
+
+  assert.equal(await room.join('主播', false), true);
+  assert.equal(addedTracks.length, 1); // 初始仅语音轨道
+
+  // 开始共享：未有人观看前不向 peer-1 发送视频轨道
+  assert.equal(await room.startScreenShare(), true);
+  assert.deepEqual(sentMessages.at(-1), {
+    type: 'share-start',
+    hasAudio: false,
+  });
+  socket().receive({
+    type: 'room',
+    room: {
+      capacity: 5,
+      members: socket().members,
+      screenShare: { sharerId: 'self', hasAudio: false, watchers: [] },
+    },
+  });
+  assert.equal(addedTracks.length, 1);
+
+  // peer-1 点击观看 -> 默认 1080p 30fps（4Mbps / 30fps）向 peer-1 推视频轨道
+  socket().receive({
+    type: 'room',
+    room: {
+      capacity: 5,
+      members: socket().members,
+      screenShare: { sharerId: 'self', hasAudio: false, watchers: ['peer-1'] },
+    },
+  });
+  assert.equal(room.screenQuality.value, '1080p30');
+  assert.equal(addedTracks.length, 2);
+  assert.equal(addedTracks[1], screenVideoTrack);
+  assert.equal(appliedParams[0]?.encodings?.[0]?.maxBitrate, 4_000_000);
+  assert.equal(appliedParams[0]?.encodings?.[0]?.maxFramerate, 30);
+
+  // 共享中热切换画质为 720p 15fps -> 应用新约束与码率上限并持久化
+  await room.setScreenQuality('720p15');
+  assert.equal(room.screenQuality.value, '720p15');
+  assert.equal(screenVideoTrack.applyConstraints.mock.callCount(), 1);
+  assert.equal(appliedParams.at(-1)?.encodings?.[0]?.maxBitrate, 1_500_000);
+  assert.equal(appliedParams.at(-1)?.encodings?.[0]?.maxFramerate, 15);
+
+  // peer-1 停止观看 -> 移除视频 sender，不停止本地采集与语音
+  socket().receive({
+    type: 'room',
+    room: {
+      capacity: 5,
+      members: socket().members,
+      screenShare: { sharerId: 'self', hasAudio: false, watchers: [] },
+    },
+  });
+  assert.equal(removedSenders.length, 1);
+  assert.equal(screenVideoTrack.stop.mock.callCount(), 0);
+  assert.equal(micTrack.stop.mock.callCount(), 0);
+
+  // 主动停止共享 -> 释放屏幕轨道、发 share-stop，但语音轨道继续运行
+  room.stopScreenShare();
+  assert.equal(screenVideoTrack.stop.mock.callCount(), 1);
+  assert.equal(micTrack.stop.mock.callCount(), 0);
+  assert.deepEqual(sentMessages.at(-1), { type: 'share-stop' });
+  room.leave();
+});

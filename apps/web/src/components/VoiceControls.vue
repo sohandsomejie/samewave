@@ -10,6 +10,7 @@ const props = defineProps<{
   muted: boolean;
   deafened: boolean;
   sharing: SharingState;
+  sharerName?: string;
   connectionIssue: boolean;
   sharingAvailable?: boolean;
   statusText?: string;
@@ -23,6 +24,8 @@ const emit = defineEmits<{
   join: [];
   toggleMute: [];
   toggleDeafen: [];
+  startShare: [];
+  stopShare: [];
   openSettings: [];
   leave: [];
 }>();
@@ -34,6 +37,13 @@ const micLabel = computed(() =>
 const deafenLabel = computed(() =>
   props.deafened ? '取消耳机静音' : '耳机静音（屏蔽所有声音）',
 );
+const shareLabel = computed(() => {
+  if (!props.sharingAvailable) return '当前浏览器不支持屏幕共享';
+  if (props.sharing === 'self') return '停止共享屏幕';
+  if (props.sharing === 'friend')
+    return `${props.sharerName || '朋友'} 正在共享，一次只能有一位朋友共享`;
+  return '共享屏幕';
+});
 const settingsActive = computed(
   () => Boolean(props.forceRelay) || Boolean(props.hasRelayConnection),
 );
@@ -109,12 +119,16 @@ const micSpeaking = computed(
           <button
             type="button"
             class="dock-btn"
-            aria-label="屏幕共享即将开放"
-            title="屏幕共享即将开放"
-            disabled
+            :class="{ 'is-sharing': sharing === 'self' }"
+            :aria-label="shareLabel"
+            :title="shareLabel"
+            :disabled="!sharingAvailable || sharing === 'friend'"
+            @click="sharing === 'self' ? emit('stopShare') : emit('startShare')"
           >
             <AppIcon name="monitor" :size="19" />
-            <span class="dock-btn-label">共享</span>
+            <span class="dock-btn-label">{{
+              sharing === 'self' ? '停止共享' : '共享'
+            }}</span>
           </button>
 
           <button

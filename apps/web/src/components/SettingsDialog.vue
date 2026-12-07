@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted } from 'vue';
 import AppDialog from './AppDialog.vue';
 import AppIcon from './AppIcon.vue';
+import { SCREEN_SHARE_QUALITY_PRESETS } from '../features/room/screenShareQuality';
+import type { ScreenShareQualityId } from '../features/room/screenShareQuality';
 import type {
   AudioDeviceOption,
   PeerConnectionDetail,
@@ -15,6 +17,7 @@ const props = defineProps<{
   activeMicLabel: string;
   micHardwareMuted: boolean;
   localInputLevel: number;
+  screenQuality: ScreenShareQualityId;
   forceRelay: boolean;
   hasRelayConnection: boolean;
   connectionDetails: PeerConnectionDetail[];
@@ -25,6 +28,7 @@ const emit = defineEmits<{
   close: [];
   selectMic: [deviceId: string];
   refreshDevices: [];
+  setScreenQuality: [id: ScreenShareQualityId];
   setForceRelay: [enabled: boolean];
   startPreview: [];
   stopPreview: [];
@@ -115,6 +119,41 @@ onBeforeUnmount(() => {
           检测到当前麦克风处于系统静音或被其他程序占用，请检查设备开关或切换其他麦克风。
         </p>
       </div>
+    </section>
+
+    <section class="settings-section">
+      <div class="settings-section-head">
+        <h3>屏幕共享画质</h3>
+      </div>
+
+      <div class="mic-select-wrap">
+        <select
+          id="screen-quality-select"
+          class="select-input"
+          :value="screenQuality"
+          aria-label="选择屏幕共享分辨率与帧率"
+          @change="
+            emit(
+              'setScreenQuality',
+              ($event.target as HTMLSelectElement)
+                .value as ScreenShareQualityId,
+            )
+          "
+        >
+          <option
+            v-for="preset in SCREEN_SHARE_QUALITY_PRESETS"
+            :key="preset.id"
+            :value="preset.id"
+          >
+            {{ preset.label }}
+          </option>
+        </select>
+        <AppIcon class="select-chevron" name="chevron" :size="16" />
+      </div>
+      <p class="mic-active-caption">
+        默认 1080p 30 帧；共享中也可直接切换，多人观看或走中继时可降到 720p
+        省流量。
+      </p>
     </section>
 
     <section class="settings-section">

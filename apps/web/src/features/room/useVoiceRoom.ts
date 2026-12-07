@@ -1,12 +1,26 @@
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import {
+  computed,
+  markRaw,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+} from 'vue';
 import type {
+  ChatMessage,
   ClientMessage,
   IceServerConfig,
   RoomParticipant,
   RoomSnapshot,
+  ScreenShareState,
   ServerMessage,
 } from '@samewave/shared';
-import { PASSCODE_MAX_LENGTH, ROOM_CAPACITY } from '@samewave/shared';
+import {
+  CHAT_HISTORY_LIMIT,
+  CHAT_MESSAGE_MAX_LENGTH,
+  PASSCODE_MAX_LENGTH,
+  ROOM_CAPACITY,
+} from '@samewave/shared';
 import { loadNickname, saveNickname } from '../profile/nicknameStorage';
 import {
   clearPasscode,
@@ -20,11 +34,18 @@ import {
   savePeerVolumes,
 } from '../profile/audioStorage';
 import { loadForceRelay, saveForceRelay } from '../profile/relayStorage';
+import {
+  getScreenQualityPreset,
+  loadScreenQuality,
+  saveScreenQuality,
+} from './screenShareQuality';
+import type { ScreenShareQualityId } from './screenShareQuality';
 import type {
   AudioDeviceOption,
   PeerConnectionDetail,
   PeerRoute,
   RoomMember,
+  SharingState,
 } from './types';
 import { VoicePeer } from './VoicePeer';
 import { requestMicrophone } from './requestMicrophone';
@@ -77,6 +98,12 @@ export function useVoiceRoom() {
     'connecting',
   );
   const participants = ref<RoomParticipant[]>([]);
+  const chatMessages = ref<ChatMessage[]>([]);
+  const screenShare = ref<ScreenShareState | null>(null);
+  const screenQuality = ref<ScreenShareQualityId>(loadScreenQuality());
+  const localScreenStream = shallowRef<MediaStream | null>(null);
+  const remoteScreenStream = shallowRef<MediaStream | null>(null);
+  const watchingScreen = ref(false);
   const peerStates = ref<Record<string, PeerState>>({});
   const selfId = ref('');
   const retrying = ref(false);
@@ -269,6 +296,47 @@ export function useVoiceRoom() {
     void refreshAudioDevices();
   };
 
+  function stopLocalScreenTracks() {
+    const stream = localScreenStream.value;
+    localScreenStream.value = null;
+    if (!stream) return;
+    for (const track of stream.getTracks()) {
+      track.onended = null;
+      track.stop();
+    }
+  }
+  function clearRemoteScreen() {
+    watchingScreen.value = false;
+    remoteScreenStream.value = null;
+  }
+  function syncScreenSenders() {
+    const sharingNow =
+      Boolean(localScreenStream.value) &&
+      Boolean(selfId.value) &&
+      screenShare.value?.sharerId === selfId.value;
+    const watchers = new Set(
+      sharingNow ? (screenShare.value?.watchers ?? []) : [],
+    );
+    const quality = getScreenQualityPreset(screenQuality.value);
+    for (const [id, entry] of peers) {
+      entry.peer.setScreenStream(
+        sharingNow && watchers.has(id) ? localScreenStream.value : null,
+        quality,
+      );
+    }
+  }
+  function applyScreenShare(nextShare: ScreenShareState | null) {
+    const prevSharer = screenShare.value?.sharerId ?? null;
+    const nextSharer = nextShare?.sharerId ?? null;
+    screenShare.value = nextShare;
+    if (!nextShare || prevSharer !== nextSharer) {
+      clearRemoteScreen();
+      if (localScreenStream.value && nextSharer !== selfId.value)
+        stopLocalScreenTracks();
+    }
+    syncScreenSenders();
+  }
+
   function closePeers() {
     for (const entry of peers.values()) {
       entry.peer.close();
@@ -278,9 +346,12 @@ export function useVoiceRoom() {
     peers.clear();
     peerStates.value = {};
     locallyMutedPeers.value = {};
+    clearRemoteScreen();
     playbackBlocked.value = false;
   }
   function releaseMedia() {
+    stopLocalScreenTracks();
+    clearRemoteScreen();
     stopMicPreview();
     clearIceRefreshTimers();
     iceExpiresAt.value = null;
@@ -313,6 +384,7 @@ export function useVoiceRoom() {
   function applyRoom(room: RoomSnapshot) {
     participants.value = room.members;
     syncPeers();
+    applyScreenShare(room.screenShare ?? null);
   }
   function syncPeers() {
     const others = new Set(
@@ -360,6 +432,27 @@ export function useVoiceRoom() {
           void audio.play().catch(() => {
             if (active()) playbackBlocked.value = true;
           });
+        },
+        onScreenTrack: (track) => {
+          if (!active() || !watchingScreen.value) return;
+          if (screenShare.value?.sharerId !== id) return;
+          const existing = remoteScreenStream.value?.getTracks() ?? [];
+          const nextTracks = existing.filter(
+            (item) => item.id !== track.id && item.kind !== track.kind,
+          );
+          nextTracks.push(track);
+          remoteScreenStream.value = markRaw(new MediaStream(nextTracks));
+          track.onended = () => {
+            if (!remoteScreenStream.value) return;
+            const remaining = remoteScreenStream.value
+              .getTracks()
+              .filter(
+                (item) => item.id !== track.id && item.readyState === 'live',
+              );
+            remoteScreenStream.value = remaining.length
+              ? markRaw(new MediaStream(remaining))
+              : null;
+          };
         },
         onState: (state) => {
           if (active())
@@ -463,6 +556,9 @@ export function useVoiceRoom() {
           startKeepalive();
           passcodeRequired.value = Boolean(message.passcodeRequired);
           participants.value = message.room.members;
+          screenShare.value = message.room.screenShare ?? null;
+          if (Array.isArray(message.messages))
+            chatMessages.value = message.messages.slice(-CHAT_HISTORY_LIMIT);
           resolve();
           if (desiredMembership) {
             closePeers();
@@ -471,7 +567,17 @@ export function useVoiceRoom() {
         } else if (message.type === 'pong') {
           /* 应用层心跳回执，仅用于保持反向代理与弱网长连接活跃。 */
         } else if (message.type === 'room') applyRoom(message.room);
-        else if (message.type === 'joined') {
+        else if (message.type === 'chat') {
+          if (
+            !chatMessages.value.some((item) => item.id === message.message.id)
+          ) {
+            const next = [...chatMessages.value, message.message];
+            chatMessages.value =
+              next.length > CHAT_HISTORY_LIMIT
+                ? next.slice(-CHAT_HISTORY_LIMIT)
+                : next;
+          }
+        } else if (message.type === 'joined') {
           // 旧会话或已取消的加入回执不能恢复麦克风或成员身份。
           if (!pendingJoin || !localStream) {
             send({ type: 'leave' });
@@ -482,6 +588,8 @@ export function useVoiceRoom() {
           iceServers = message.iceServers;
           desiredMembership = true;
           speaking = false;
+          if (Array.isArray(message.messages))
+            chatMessages.value = message.messages.slice(-CHAT_HISTORY_LIMIT);
           scheduleIceRefresh(message.iceExpiresAt);
           const pending = pendingJoin;
           pendingJoin = null;
@@ -505,6 +613,9 @@ export function useVoiceRoom() {
             activePasscode = '';
             savedPasscode.value = '';
             clearPasscode();
+          } else if (message.code === 'SHARE_BUSY') {
+            stopLocalScreenTracks();
+            syncScreenSenders();
           }
           if (pendingJoin) rejectJoin(message.message);
           else if (message.code !== 'PEER_UNAVAILABLE') notify(message.message);
@@ -523,7 +634,11 @@ export function useVoiceRoom() {
         rejectReady?.(new Error('连接房间服务失败，请确认服务已启动。'));
         rejectReady = undefined;
         rejectJoin('与房间服务的连接中断，请重试。');
-        if (!desiredMembership) participants.value = [];
+        if (!desiredMembership) {
+          participants.value = [];
+          screenShare.value = null;
+          if (passcodeRequired.value) chatMessages.value = [];
+        }
         scheduleReconnect();
       };
     });
@@ -808,6 +923,134 @@ export function useVoiceRoom() {
       return false;
     }
   }
+  function sendChatMessage(text: string): boolean {
+    if (phase.value !== 'joined') {
+      notify('先加入语音才能发送聊天消息。');
+      return false;
+    }
+    const normalized = text.replace(/\r\n?/gu, '\n').trim();
+    if (!normalized) return false;
+    if (normalized.length > CHAT_MESSAGE_MAX_LENGTH) {
+      notify(`单条消息最多 ${CHAT_MESSAGE_MAX_LENGTH} 个字符。`);
+      return false;
+    }
+    if (!send({ type: 'chat', text: normalized })) {
+      notify('当前连接已断开，消息未能发出。');
+      return false;
+    }
+    return true;
+  }
+  async function startScreenShare(): Promise<boolean> {
+    if (phase.value !== 'joined') return false;
+    if (screenShare.value && screenShare.value.sharerId !== selfId.value) {
+      notify(`${sharerName.value} 正在共享，一次只能有一位朋友共享。`);
+      return false;
+    }
+    if (localScreenStream.value) return true;
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      notify('当前浏览器不支持屏幕共享。');
+      return false;
+    }
+    const ticket = operation;
+    const preset = getScreenQualityPreset(screenQuality.value);
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { ideal: preset.width, max: preset.width },
+          height: { ideal: preset.height, max: preset.height },
+          frameRate: { ideal: preset.frameRate, max: preset.frameRate },
+        },
+        audio: true,
+      });
+      if (
+        ticket !== operation ||
+        phase.value !== 'joined' ||
+        (screenShare.value && screenShare.value.sharerId !== selfId.value)
+      ) {
+        stream.getTracks().forEach((track) => track.stop());
+        if (screenShare.value && screenShare.value.sharerId !== selfId.value)
+          notify(`${sharerName.value} 已经先一步开始共享了。`);
+        return false;
+      }
+      const videoTrack = stream.getVideoTracks()[0];
+      if (!videoTrack) {
+        stream.getTracks().forEach((track) => track.stop());
+        notify('没有获取到屏幕视频画面，请重试。');
+        return false;
+      }
+      localScreenStream.value = markRaw(stream);
+      videoTrack.onended = () => {
+        if (localScreenStream.value === stream) stopScreenShare();
+      };
+      const hasAudio = stream.getAudioTracks().length > 0;
+      if (!send({ type: 'share-start', hasAudio })) {
+        stopLocalScreenTracks();
+        notify('连接未就绪，暂时无法开始屏幕共享。');
+        return false;
+      }
+      notify(
+        hasAudio
+          ? '已开始屏幕共享（含画面声音），朋友点击观看即可看到。'
+          : '已开始屏幕共享，朋友点击观看即可看到。',
+      );
+      return true;
+    } catch (reason) {
+      const name = reason instanceof Error ? reason.name : '';
+      if (name === 'NotAllowedError' || name === 'AbortError') return false;
+      notify('无法启动屏幕共享，请检查系统屏幕录制权限。');
+      return false;
+    }
+  }
+  async function setScreenQuality(id: ScreenShareQualityId) {
+    const preset = getScreenQualityPreset(id);
+    if (screenQuality.value === preset.id) return;
+    screenQuality.value = preset.id;
+    saveScreenQuality(preset.id);
+    if (localScreenStream.value) {
+      const videoTrack = localScreenStream.value.getVideoTracks()[0];
+      if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
+        try {
+          await videoTrack.applyConstraints({
+            width: { ideal: preset.width, max: preset.width },
+            height: { ideal: preset.height, max: preset.height },
+            frameRate: { ideal: preset.frameRate, max: preset.frameRate },
+          });
+        } catch {
+          /* 部分共享源不支持动态调整分辨率约束，仍应用新码率上限。 */
+        }
+      }
+      for (const entry of peers.values()) entry.peer.setScreenQuality(preset);
+      notify(`共享画质已切换为 ${preset.shortLabel}。`);
+    }
+  }
+  function stopScreenShare(silent = false) {
+    const hadLocal = Boolean(localScreenStream.value);
+    const wasSharer = screenShare.value?.sharerId === selfId.value;
+    stopLocalScreenTracks();
+    syncScreenSenders();
+    if (wasSharer) {
+      send({ type: 'share-stop' });
+      if (!silent) notify('已停止屏幕共享，语音通话继续。');
+    } else if (hadLocal && !silent) {
+      notify('已停止屏幕共享。');
+    }
+  }
+  function watchScreenShare() {
+    if (
+      phase.value !== 'joined' ||
+      !screenShare.value ||
+      screenShare.value.sharerId === selfId.value
+    )
+      return;
+    watchingScreen.value = true;
+    remoteScreenStream.value = null;
+    send({ type: 'share-watch', watching: true });
+  }
+  function stopWatchingScreen() {
+    if (!watchingScreen.value) return;
+    clearRemoteScreen();
+    send({ type: 'share-watch', watching: false });
+  }
   function setForceRelay(enabled: boolean) {
     if (forceRelay.value === enabled) return;
     forceRelay.value = enabled;
@@ -932,6 +1175,31 @@ export function useVoiceRoom() {
       (detail) => detail.state === 'connected' && detail.route === 'relay',
     ),
   );
+  const sharingState = computed<SharingState>(() => {
+    if (!screenShare.value) return 'none';
+    return screenShare.value.sharerId === selfId.value ? 'self' : 'friend';
+  });
+  const sharerName = computed(() => {
+    const id = screenShare.value?.sharerId;
+    if (!id) return '';
+    return (
+      participants.value.find((member) => member.id === id)?.nickname ?? '朋友'
+    );
+  });
+  const screenWatcherCount = computed(
+    () => screenShare.value?.watchers.length ?? 0,
+  );
+  const activeScreenStream = computed<MediaStream | null>(() => {
+    if (sharingState.value === 'self') return localScreenStream.value;
+    if (sharingState.value === 'friend' && watchingScreen.value)
+      return remoteScreenStream.value;
+    return null;
+  });
+  const canScreenShare = computed(
+    () =>
+      typeof navigator !== 'undefined' &&
+      typeof navigator.mediaDevices?.getDisplayMedia === 'function',
+  );
 
   const colors = ['peach', 'violet', 'mint'] as const;
   const members = computed<RoomMember[]>(() =>
@@ -975,6 +1243,7 @@ export function useVoiceRoom() {
         muted: member.muted,
         speaking: member.speaking && !member.muted,
         isSelf: self,
+        sharing: screenShare.value?.sharerId === member.id,
         connectionState: self ? 'connected' : state?.state,
         connectionLabel: self
           ? undefined
@@ -1036,6 +1305,16 @@ export function useVoiceRoom() {
     error,
     toast,
     members,
+    chatMessages,
+    screenShare,
+    screenQuality,
+    sharingState,
+    sharerName,
+    screenWatcherCount,
+    watchingScreen,
+    activeScreenStream,
+    canScreenShare,
+    selfId,
     signalState,
     connectionIssue,
     connectionDetails,
@@ -1050,6 +1329,12 @@ export function useVoiceRoom() {
     leave,
     toggleMute,
     toggleDeafen,
+    sendChatMessage,
+    startScreenShare,
+    setScreenQuality,
+    stopScreenShare,
+    watchScreenShare,
+    stopWatchingScreen,
     setPeerVolume,
     togglePeerMute,
     selectMicrophone,

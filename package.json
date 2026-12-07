@@ -1,6 +1,6 @@
 {
   "name": "samewave",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "MIT",
   "description": "同频 · Samewave：轻量化、可自托管的多人 WebRTC 语音频道与游戏房间",

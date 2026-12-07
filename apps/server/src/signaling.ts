@@ -1,8 +1,9 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, Server } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { ROOM_CAPACITY } from '@samewave/shared';
+import { CHAT_HISTORY_LIMIT, ROOM_CAPACITY } from '@samewave/shared';
 import type {
+  ChatMessage,
   IceServerConfig,
   RoomParticipant,
   RoomSnapshot,
@@ -30,9 +31,13 @@ interface Client {
   closeReason: string | null;
   windowStarted: number;
   messages: number;
+  chatWindowStarted: number;
+  chatCount: number;
 }
 
 const MAX_FAILED_PASSCODES = 5;
+const CHAT_RATE_WINDOW_MS = 5000;
+const CHAT_RATE_MAX = 5;
 const sha256 = (value: string) => createHash('sha256').update(value).digest();
 
 export function attachSignaling(
@@ -41,7 +46,7 @@ export function attachSignaling(
 ) {
   const wss = new WebSocketServer({
     noServer: true,
-    maxPayload: 32768,
+    maxPayload: 65536,
     perMessageDeflate: false,
   });
   const normalizedPasscode = options.roomPasscode?.trim() ?? '';
@@ -59,14 +64,31 @@ export function attachSignaling(
       timingSafeEqual(sha256(candidate), passcodeDigest));
   const clients = new Set<Client>();
   const members = new Map<string, Client>();
+  const chatHistory: ChatMessage[] = [];
+  let activeShare: {
+    sharerId: string;
+    hasAudio: boolean;
+    watchers: Set<string>;
+  } | null = null;
   const snapshot = (): RoomSnapshot => ({
     capacity: ROOM_CAPACITY,
     members: [...members.values()].map((client) => ({ ...client.member! })),
+    screenShare: activeShare
+      ? {
+          sharerId: activeShare.sharerId,
+          hasAudio: activeShare.hasAudio,
+          watchers: [...activeShare.watchers],
+        }
+      : null,
   });
   const snapshotFor = (client: Client): RoomSnapshot =>
     !passcodeRequired || client.authorized
       ? snapshot()
-      : { capacity: ROOM_CAPACITY, members: [] };
+      : { capacity: ROOM_CAPACITY, members: [], screenShare: null };
+  const messagesFor = (client: Client): ChatMessage[] =>
+    !passcodeRequired || client.authorized
+      ? chatHistory.map((item) => ({ ...item }))
+      : [];
   function send(client: Client, message: ServerMessage) {
     if (client.socket.readyState !== WebSocket.OPEN) return;
     if (client.socket.bufferedAmount > 512 * 1024) {
@@ -87,6 +109,11 @@ export function attachSignaling(
       if (!passcodeRequired || client.authorized)
         send(client, { type: 'room', room });
   }
+  function broadcastChat(message: ChatMessage) {
+    for (const client of clients)
+      if (!passcodeRequired || client.authorized)
+        send(client, { type: 'chat', message });
+  }
   const logEvent = (event: string, detail: Record<string, unknown> = {}) => {
     if (process.env.NODE_ENV === 'production')
       console.info(
@@ -98,6 +125,12 @@ export function attachSignaling(
     const leftId = client.member.id;
     members.delete(leftId);
     client.member = null;
+    if (activeShare?.sharerId === leftId) {
+      activeShare = null;
+      logEvent('share_stopped', { sharerId: leftId, reason: 'member_left' });
+    } else if (activeShare) {
+      activeShare.watchers.delete(leftId);
+    }
     logEvent('member_left', { id: leftId, members: members.size, reason });
     broadcast();
   }
@@ -146,12 +179,15 @@ export function attachSignaling(
       closeReason: null,
       windowStarted: Date.now(),
       messages: 0,
+      chatWindowStarted: Date.now(),
+      chatCount: 0,
     };
     clients.add(client);
     send(client, {
       type: 'welcome',
       room: snapshotFor(client),
       passcodeRequired,
+      messages: messagesFor(client),
     });
     socket.on('pong', () => {
       client.missedPongs = 0;
@@ -227,6 +263,7 @@ export function attachSignaling(
           id,
           room: snapshot(),
           iceServers: ice.servers,
+          messages: messagesFor(client),
           ...(ice.expiresAt !== undefined
             ? { iceExpiresAt: ice.expiresAt }
             : {}),
@@ -272,6 +309,84 @@ export function attachSignaling(
         client.member.muted = message.muted;
         client.member.speaking = speaking;
         broadcast();
+        return;
+      }
+      if (message.type === 'chat') {
+        const now = Date.now();
+        if (now - client.chatWindowStarted > CHAT_RATE_WINDOW_MS) {
+          client.chatWindowStarted = now;
+          client.chatCount = 0;
+        }
+        if (++client.chatCount > CHAT_RATE_MAX) {
+          error(client, 'RATE_LIMITED', '发消息太快了，稍微歇一秒再发。');
+          return;
+        }
+        const chatMessage: ChatMessage = {
+          id: randomUUID(),
+          senderId: client.member.id,
+          senderName: client.member.nickname,
+          text: message.text,
+          sentAt: now,
+        };
+        chatHistory.push(chatMessage);
+        if (chatHistory.length > CHAT_HISTORY_LIMIT)
+          chatHistory.splice(0, chatHistory.length - CHAT_HISTORY_LIMIT);
+        logEvent('chat_message', {
+          id: chatMessage.id,
+          senderId: chatMessage.senderId,
+          length: chatMessage.text.length,
+        });
+        broadcastChat(chatMessage);
+        return;
+      }
+      if (message.type === 'share-start') {
+        if (activeShare && activeShare.sharerId !== client.member.id) {
+          const sharerName =
+            members.get(activeShare.sharerId)?.member?.nickname ?? '有朋友';
+          error(
+            client,
+            'SHARE_BUSY',
+            `${sharerName} 正在共享，一次只能有一位朋友共享。`,
+          );
+          return;
+        }
+        const watchers =
+          activeShare?.sharerId === client.member.id
+            ? activeShare.watchers
+            : new Set<string>();
+        activeShare = {
+          sharerId: client.member.id,
+          hasAudio: message.hasAudio,
+          watchers,
+        };
+        logEvent('share_started', {
+          sharerId: client.member.id,
+          hasAudio: message.hasAudio,
+        });
+        broadcast();
+        return;
+      }
+      if (message.type === 'share-stop') {
+        if (activeShare?.sharerId === client.member.id) {
+          activeShare = null;
+          logEvent('share_stopped', {
+            sharerId: client.member.id,
+            reason: 'manual',
+          });
+          broadcast();
+        }
+        return;
+      }
+      if (message.type === 'share-watch') {
+        if (!activeShare || activeShare.sharerId === client.member.id) return;
+        const had = activeShare.watchers.has(client.member.id);
+        if (message.watching && !had) {
+          activeShare.watchers.add(client.member.id);
+          broadcast();
+        } else if (!message.watching && had) {
+          activeShare.watchers.delete(client.member.id);
+          broadcast();
+        }
         return;
       }
       const target = members.get(message.to);

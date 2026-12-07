@@ -1,16 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppIcon from './components/AppIcon.vue';
 import AppDialog from './components/AppDialog.vue';
 import VoiceControls from './components/VoiceControls.vue';
 import RoomStage from './components/RoomStage.vue';
-import ChatPlaceholder from './components/ChatPlaceholder.vue';
+import RoomChat from './components/RoomChat.vue';
 import SettingsDialog from './components/SettingsDialog.vue';
 import { ROOM_CAPACITY } from './features/room/config';
 import { useVoiceRoom } from './features/room/useVoiceRoom';
 
 const room = useVoiceRoom();
 const chatVisible = ref(true);
+const unreadChatCount = ref(0);
 const modal = ref<'join' | 'leave' | 'stats' | null>('join');
 const nickname = ref(room.savedNickname.value);
 const passcode = ref(room.savedPasscode.value);
@@ -88,6 +89,21 @@ function handleKeydown(event: KeyboardEvent) {
   }
 }
 
+function toggleChatPanel() {
+  chatVisible.value = !chatVisible.value;
+  if (chatVisible.value) unreadChatCount.value = 0;
+}
+
+watch(
+  () => room.chatMessages.value.length,
+  (nextLen, prevLen) => {
+    if (chatVisible.value || nextLen <= prevLen) return;
+    const last = room.chatMessages.value[nextLen - 1];
+    if (last && last.senderId !== room.selfId.value)
+      unreadChatCount.value = Math.min(99, unreadChatCount.value + 1);
+  },
+);
+
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown);
 });
@@ -151,9 +167,15 @@ onBeforeUnmount(() => {
           :aria-expanded="chatVisible"
           aria-controls="chat-panel"
           :class="{ 'is-active': chatVisible }"
-          @click="chatVisible = !chatVisible"
+          @click="toggleChatPanel"
         >
           <AppIcon name="chat" :size="18" />
+          <span
+            v-if="!chatVisible && unreadChatCount > 0"
+            class="chat-unread-badge"
+          >
+            {{ unreadChatCount > 9 ? '9+' : unreadChatCount }}
+          </span>
         </button>
       </div>
     </header>
@@ -203,13 +225,25 @@ onBeforeUnmount(() => {
           :members="room.members.value"
           :joined="joined"
           :joining="joining"
+          :deafened="room.deafened.value"
           :passcode-required="room.passcodeRequired.value"
           :connection-issue="room.connectionIssue.value"
           :local-input-level="room.localInputLevel.value"
+          :screen-share="room.screenShare.value"
+          :screen-quality="room.screenQuality.value"
+          :sharing-state="room.sharingState.value"
+          :sharer-name="room.sharerName.value"
+          :screen-watcher-count="room.screenWatcherCount.value"
+          :watching-screen="room.watchingScreen.value"
+          :active-screen-stream="room.activeScreenStream.value"
           @join="requestJoin"
           @copy-link="copyRoomLink"
           @set-peer-volume="room.setPeerVolume"
           @toggle-peer-mute="room.togglePeerMute"
+          @watch-screen="room.watchScreenShare"
+          @stop-watching="room.stopWatchingScreen"
+          @stop-sharing="room.stopScreenShare"
+          @set-screen-quality="room.setScreenQuality"
         />
 
         <VoiceControls
@@ -218,8 +252,9 @@ onBeforeUnmount(() => {
           :nickname="room.nickname.value"
           :muted="room.muted.value"
           :deafened="room.deafened.value"
-          sharing="none"
-          :sharing-available="false"
+          :sharing="room.sharingState.value"
+          :sharer-name="room.sharerName.value"
+          :sharing-available="room.canScreenShare.value"
           :status-text="room.statusText.value"
           :connection-issue="room.connectionIssue.value"
           :force-relay="room.forceRelay.value"
@@ -229,12 +264,22 @@ onBeforeUnmount(() => {
           @join="requestJoin"
           @toggle-mute="room.toggleMute"
           @toggle-deafen="room.toggleDeafen"
+          @start-share="room.startScreenShare"
+          @stop-share="room.stopScreenShare"
           @open-settings="modal = 'stats'"
           @leave="modal = 'leave'"
         />
       </div>
 
-      <ChatPlaceholder v-if="chatVisible" />
+      <RoomChat
+        v-if="chatVisible"
+        :messages="room.chatMessages.value"
+        :joined="joined"
+        :passcode-required="room.passcodeRequired.value"
+        :self-id="room.selfId.value"
+        @send="room.sendChatMessage"
+        @notify="room.notify"
+      />
     </main>
 
     <Transition name="toast">
@@ -361,6 +406,7 @@ onBeforeUnmount(() => {
       :active-mic-label="room.activeMicLabel.value"
       :mic-hardware-muted="room.micHardwareMuted.value"
       :local-input-level="room.localInputLevel.value"
+      :screen-quality="room.screenQuality.value"
       :force-relay="room.forceRelay.value"
       :has-relay-connection="room.hasRelayConnection.value"
       :connection-details="room.connectionDetails.value"
@@ -368,6 +414,7 @@ onBeforeUnmount(() => {
       @close="modal = null"
       @select-mic="room.selectMicrophone"
       @refresh-devices="room.refreshAudioDevices"
+      @set-screen-quality="room.setScreenQuality"
       @set-force-relay="room.setForceRelay"
       @start-preview="room.startMicPreview"
       @stop-preview="room.stopMicPreview"

@@ -1,4 +1,8 @@
-import { NICKNAME_MAX_LENGTH, PASSCODE_MAX_LENGTH } from '@samewave/shared';
+import {
+  CHAT_MESSAGE_MAX_LENGTH,
+  NICKNAME_MAX_LENGTH,
+  PASSCODE_MAX_LENGTH,
+} from '@samewave/shared';
 import type { ClientMessage, SignalData } from '@samewave/shared';
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -14,7 +18,7 @@ export function validSignal(value: unknown): value is SignalData {
       (description.type === 'offer' || description.type === 'answer') &&
       typeof description.sdp === 'string' &&
       description.sdp.length > 0 &&
-      description.sdp.length <= 20000
+      description.sdp.length <= 32000
     );
   }
   if (value.kind === 'candidate') {
@@ -84,6 +88,27 @@ export function parseMessage(raw: string): ClientMessage | null {
         message.to.length <= 64 &&
         validSignal(message.data)
         ? { type: 'signal', to: message.to, data: message.data }
+        : null;
+    case 'chat': {
+      if (typeof message.text !== 'string') return null;
+      const normalized = message.text.replace(/\r\n?/gu, '\n').trim();
+      if (
+        !normalized ||
+        normalized.length > CHAT_MESSAGE_MAX_LENGTH ||
+        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(normalized)
+      )
+        return null;
+      return { type: 'chat', text: normalized };
+    }
+    case 'share-start':
+      return typeof message.hasAudio === 'boolean'
+        ? { type: 'share-start', hasAudio: message.hasAudio }
+        : null;
+    case 'share-stop':
+      return { type: 'share-stop' };
+    case 'share-watch':
+      return typeof message.watching === 'boolean'
+        ? { type: 'share-watch', watching: message.watching }
         : null;
     default:
       return null;

@@ -1,4 +1,9 @@
 import type { IceServerConfig, SignalData } from '@samewave/shared';
+import {
+  DEFAULT_SCREEN_QUALITY_ID,
+  getScreenQualityPreset,
+} from './screenShareQuality';
+import type { ScreenShareQualityPreset } from './screenShareQuality';
 import type { PeerRoute } from './types';
 
 export interface PeerStatsSnapshot {
@@ -25,16 +30,24 @@ interface VoicePeerOptions {
   iceTransportPolicy?: RTCIceTransportPolicy;
   onSignal: (data: SignalData) => void;
   onTrack: (event: RTCTrackEvent) => void;
+  onScreenTrack?: (track: MediaStreamTrack, stream?: MediaStream) => void;
   onState: (state: RTCPeerConnectionState) => void;
   onError: (error: unknown) => void;
 }
 
-/** 一对成员一个实例；默认优先直连，可按用户设置切换为强制中继，支持同时发起协商。 */
+/** 一对成员一个实例；承载语音与按需屏幕共享，默认优先直连，支持同时发起协商。 */
 export class VoicePeer {
   private readonly pc: RTCPeerConnection;
   private readonly polite: boolean;
   private iceServers: IceServerConfig[];
   private iceTransportPolicy: RTCIceTransportPolicy;
+  private micSender: RTCRtpSender | null = null;
+  private screenSenders: RTCRtpSender[] = [];
+  private screenStream: MediaStream | null = null;
+  private screenQuality: ScreenShareQualityPreset = getScreenQualityPreset(
+    DEFAULT_SCREEN_QUALITY_ID,
+  );
+  private voiceAudioTrackId: string | null = null;
   private makingOffer = false;
   private ignoreOffer = false;
   private settingAnswer = false;
@@ -54,7 +67,22 @@ export class VoicePeer {
       iceTransportPolicy: this.iceTransportPolicy,
     });
     this.pc.ontrack = (event) => {
-      if (!this.closed) options.onTrack(event);
+      if (this.closed) return;
+      if (event.track.kind === 'video') {
+        options.onScreenTrack?.(event.track, event.streams[0]);
+        return;
+      }
+      if (event.track.kind === 'audio') {
+        if (
+          !this.voiceAudioTrackId ||
+          this.voiceAudioTrackId === event.track.id
+        ) {
+          this.voiceAudioTrackId = event.track.id;
+          options.onTrack(event);
+        } else {
+          options.onScreenTrack?.(event.track, event.streams[0]);
+        }
+      }
     };
     this.pc.onicecandidate = ({ candidate }) => {
       if (!this.closed && candidate)
@@ -95,15 +123,20 @@ export class VoicePeer {
       try {
         this.makingOffer = true;
         await this.pc.setLocalDescription();
-        if (!this.closed) this.sendDescription();
+        if (!this.closed) {
+          this.sendDescription();
+          this.applyScreenBitrate();
+        }
       } catch (error) {
         if (!this.closed) options.onError(error);
       } finally {
         this.makingOffer = false;
       }
     };
-    for (const track of options.stream.getAudioTracks())
-      this.pc.addTrack(track, options.stream);
+    for (const track of options.stream.getAudioTracks()) {
+      const sender = this.pc.addTrack(track, options.stream);
+      if (sender && !this.micSender) this.micSender = sender;
+    }
   }
 
   private sendDescription() {
@@ -215,10 +248,18 @@ export class VoicePeer {
   }
 
   async replaceAudioTrack(track: MediaStreamTrack): Promise<boolean> {
-    if (this.closed || typeof this.pc.getSenders !== 'function') return false;
-    const sender = this.pc
-      .getSenders()
-      .find((item) => item.track?.kind === 'audio' || item.track === null);
+    if (this.closed) return false;
+    const sender =
+      this.micSender ??
+      (typeof this.pc.getSenders === 'function'
+        ? this.pc
+            .getSenders()
+            .find(
+              (item) =>
+                !this.screenSenders.includes(item) &&
+                (item.track?.kind === 'audio' || item.track === null),
+            )
+        : undefined);
     if (!sender || typeof sender.replaceTrack !== 'function') return false;
     try {
       await sender.replaceTrack(track);
@@ -226,6 +267,61 @@ export class VoicePeer {
     } catch {
       return false;
     }
+  }
+
+  private applyScreenBitrate() {
+    for (const sender of this.screenSenders) {
+      if (
+        sender.track?.kind !== 'video' ||
+        typeof sender.getParameters !== 'function' ||
+        typeof sender.setParameters !== 'function'
+      )
+        continue;
+      try {
+        const params = sender.getParameters();
+        const encodings = params.encodings?.length ? params.encodings : [{}];
+        encodings[0] = {
+          ...encodings[0],
+          maxBitrate: this.screenQuality.maxBitrateBps,
+          maxFramerate: this.screenQuality.frameRate,
+        };
+        params.encodings = encodings;
+        void sender.setParameters(params).catch(() => {});
+      } catch {
+        /* 部分浏览器不支持动态写入码率参数，按默认自适应处理。 */
+      }
+    }
+  }
+
+  setScreenQuality(quality: ScreenShareQualityPreset) {
+    this.screenQuality = quality;
+    if (!this.closed && this.screenSenders.length) this.applyScreenBitrate();
+  }
+
+  setScreenStream(
+    stream: MediaStream | null,
+    quality: ScreenShareQualityPreset = this.screenQuality,
+  ) {
+    this.screenQuality = quality;
+    if (this.closed || this.screenStream === stream) {
+      if (!this.closed && this.screenSenders.length) this.applyScreenBitrate();
+      return;
+    }
+    for (const sender of this.screenSenders.splice(0)) {
+      try {
+        if (typeof this.pc.removeTrack === 'function')
+          this.pc.removeTrack(sender);
+      } catch {
+        /* 忽略连接已关闭或轨道已移除时的异常。 */
+      }
+    }
+    this.screenStream = stream;
+    if (!stream) return;
+    for (const track of stream.getTracks()) {
+      const sender = this.pc.addTrack(track, stream);
+      if (sender) this.screenSenders.push(sender);
+    }
+    this.applyScreenBitrate();
   }
 
   async localAudioLevel(): Promise<number> {
@@ -272,11 +368,14 @@ export class VoicePeer {
           pair = stats.get(report.selectedCandidatePairId);
         if (
           report.type === 'outbound-rtp' &&
-          report.kind === 'audio' &&
+          (report.kind === 'audio' || report.kind === 'video') &&
           typeof report.bytesSent === 'number'
         )
           bytesSent = (bytesSent ?? 0) + report.bytesSent;
-        if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+        if (
+          report.type === 'inbound-rtp' &&
+          (report.kind === 'audio' || report.kind === 'video')
+        ) {
           if (typeof report.bytesReceived === 'number')
             bytesReceived = (bytesReceived ?? 0) + report.bytesReceived;
           if (typeof report.packetsReceived === 'number')
@@ -386,6 +485,9 @@ export class VoicePeer {
   close() {
     this.closed = true;
     this.previousStats = null;
+    this.screenStream = null;
+    this.screenSenders = [];
+    this.micSender = null;
     clearTimeout(this.restartTimer);
     this.queuedCandidates = [];
     this.pc.ontrack = null;

@@ -1,17 +1,28 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import type { ScreenShareState } from '@samewave/shared';
 import AppIcon from './AppIcon.vue';
 import MemberTile from './MemberTile.vue';
+import ScreenShareView from './ScreenShareView.vue';
 import { ROOM_CAPACITY } from '../features/room/config';
-import type { RoomMember } from '../features/room/types';
+import type { ScreenShareQualityId } from '../features/room/screenShareQuality';
+import type { RoomMember, SharingState } from '../features/room/types';
 
 const props = defineProps<{
   members: RoomMember[];
   joined: boolean;
   joining: boolean;
+  deafened: boolean;
   passcodeRequired: boolean;
   connectionIssue: boolean;
   localInputLevel: number;
+  screenShare: ScreenShareState | null;
+  screenQuality: ScreenShareQualityId;
+  sharingState: SharingState;
+  sharerName: string;
+  screenWatcherCount: number;
+  watchingScreen: boolean;
+  activeScreenStream: MediaStream | null;
 }>();
 
 const emit = defineEmits<{
@@ -19,10 +30,30 @@ const emit = defineEmits<{
   copyLink: [];
   setPeerVolume: [id: string, percent: number];
   togglePeerMute: [id: string];
+  watchScreen: [];
+  stopWatching: [];
+  stopSharing: [];
+  setScreenQuality: [id: ScreenShareQualityId];
 }>();
+
+const showTheater = computed(
+  () =>
+    props.joined &&
+    (props.sharingState === 'self' ||
+      (props.sharingState === 'friend' && props.watchingScreen)),
+);
+
+const showWatchBanner = computed(
+  () =>
+    props.joined &&
+    props.sharingState === 'friend' &&
+    !props.watchingScreen &&
+    Boolean(props.screenShare),
+);
 
 const showInviteSlot = computed(
   () =>
+    !showTheater.value &&
     props.joined &&
     props.members.length > 0 &&
     props.members.length < ROOM_CAPACITY &&
@@ -52,13 +83,85 @@ const gridLayoutClass = computed(() => {
         <span class="stage-subtitle">固定语音频道</span>
       </div>
       <div class="stage-bar-right">
-        <span class="soon-badge stage-share-pill">
-          <AppIcon name="monitor" :size="13" />屏幕共享即将开放
+        <span v-if="screenShare" class="stage-live-badge">
+          <span class="screen-live-dot" />{{ sharerName }} 正在共享
+        </span>
+        <span v-else class="soon-badge stage-share-pill">
+          <AppIcon name="monitor" :size="13" />支持 1080p 屏幕共享
         </span>
       </div>
     </div>
 
-    <div v-if="members.length" class="stage-grid-wrap">
+    <div v-if="showWatchBanner" class="share-banner" role="status">
+      <div class="share-banner-copy">
+        <span class="share-banner-icon"
+          ><AppIcon name="monitor" :size="18"
+        /></span>
+        <div>
+          <strong>{{ sharerName }} 正在共享屏幕</strong>
+          <p>
+            按需观看，不点击不会拉取视频流量{{
+              screenWatcherCount > 0 ? ` · ${screenWatcherCount} 人正在看` : ''
+            }}
+          </p>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="button button-primary button-small"
+        @click="emit('watchScreen')"
+      >
+        <AppIcon name="play" :size="14" />观看画面
+      </button>
+    </div>
+
+    <div v-if="showTheater" class="stage-theater-layout">
+      <ScreenShareView
+        :stream="activeScreenStream"
+        :sharer-name="sharerName"
+        :is-self="sharingState === 'self'"
+        :has-audio="Boolean(screenShare?.hasAudio)"
+        :watcher-count="screenWatcherCount"
+        :deafened="deafened"
+        :screen-quality="screenQuality"
+        @stop-sharing="emit('stopSharing')"
+        @stop-watching="emit('stopWatching')"
+        @set-quality="(id) => emit('setScreenQuality', id)"
+      />
+      <ul class="member-strip" aria-label="房间成员">
+        <li
+          v-for="member in members"
+          :key="member.id"
+          class="strip-chip"
+          :class="{
+            'is-speaking': member.speaking,
+            'is-sharing': member.sharing,
+          }"
+        >
+          <span class="avatar strip-avatar" :class="`avatar-${member.color}`">
+            {{ member.initial }}
+          </span>
+          <span class="strip-name">{{ member.name }}</span>
+          <span v-if="member.isSelf" class="you-badge">你</span>
+          <AppIcon
+            class="strip-icon"
+            :class="{ 'is-muted': member.muted }"
+            :name="
+              member.sharing
+                ? 'monitor'
+                : member.muted
+                  ? 'mic-off'
+                  : member.speaking
+                    ? 'wave'
+                    : 'mic'
+            "
+            :size="14"
+          />
+        </li>
+      </ul>
+    </div>
+
+    <div v-else-if="members.length" class="stage-grid-wrap">
       <div class="stage-grid" :class="gridLayoutClass">
         <MemberTile
           v-for="member in members"

@@ -1,6 +1,16 @@
 export const ROOM_CAPACITY = 5;
 export const NICKNAME_MAX_LENGTH = 16;
 export const PASSCODE_MAX_LENGTH = 64;
+export const CHAT_MESSAGE_MAX_LENGTH = 500;
+export const CHAT_HISTORY_LIMIT = 50;
+
+export interface ChatMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  text: string;
+  sentAt: number;
+}
 
 export interface RoomParticipant {
   id: string;
@@ -9,9 +19,16 @@ export interface RoomParticipant {
   speaking: boolean;
 }
 
+export interface ScreenShareState {
+  sharerId: string;
+  hasAudio: boolean;
+  watchers: string[];
+}
+
 export interface RoomSnapshot {
   capacity: number;
   members: RoomParticipant[];
+  screenShare?: ScreenShareState | null;
 }
 
 export interface IceServerConfig {
@@ -40,11 +57,20 @@ export type ClientMessage =
   | { type: 'leave' }
   | { type: 'state'; muted: boolean; speaking: boolean }
   | { type: 'signal'; to: string; data: SignalData }
+  | { type: 'chat'; text: string }
+  | { type: 'share-start'; hasAudio: boolean }
+  | { type: 'share-stop' }
+  | { type: 'share-watch'; watching: boolean }
   | { type: 'refresh-ice' }
   | { type: 'ping' };
 
 export type ServerMessage =
-  | { type: 'welcome'; room: RoomSnapshot; passcodeRequired: boolean }
+  | {
+      type: 'welcome';
+      room: RoomSnapshot;
+      passcodeRequired: boolean;
+      messages?: ChatMessage[];
+    }
   | { type: 'room'; room: RoomSnapshot }
   | {
       type: 'joined';
@@ -52,6 +78,7 @@ export type ServerMessage =
       room: RoomSnapshot;
       iceServers: IceServerConfig[];
       iceExpiresAt?: number;
+      messages?: ChatMessage[];
     }
   | {
       type: 'ice-servers';
@@ -59,6 +86,7 @@ export type ServerMessage =
       iceExpiresAt?: number;
     }
   | { type: 'signal'; from: string; data: SignalData }
+  | { type: 'chat'; message: ChatMessage }
   | { type: 'pong' }
   | {
       type: 'error';
@@ -69,6 +97,7 @@ export type ServerMessage =
         | 'ALREADY_JOINED'
         | 'PEER_UNAVAILABLE'
         | 'RATE_LIMITED'
-        | 'INVALID_PASSCODE';
+        | 'INVALID_PASSCODE'
+        | 'SHARE_BUSY';
       message: string;
     };

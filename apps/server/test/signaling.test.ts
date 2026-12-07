@@ -365,3 +365,110 @@ test('应用层 ping 返回 pong 并维持长连接活跃，未加入前也允�
   const joinedPong = await client.take((message) => message.type === 'pong');
   assert.deepEqual(joinedPong, { type: 'pong' });
 });
+
+test('房间聊天仅限已加入成员发送，口令房对未验证访客隐藏历史，且有防刷限流', async (t) => {
+  const f = await fixture({ roomPasscode: 'chat-pass' });
+  t.after(() => f.close());
+
+  const guest = await f.client();
+  assert(guest.welcome.type === 'welcome');
+  assert.deepEqual(guest.welcome.messages, []);
+  guest.send({ type: 'chat', text: '未加入不能发' });
+  const notJoined = await guest.take((message) => message.type === 'error');
+  assert(notJoined.type === 'error' && notJoined.code === 'NOT_JOINED');
+
+  const aliceClient = await f.client();
+  const alice = await join(aliceClient, 'Alice', 'chat-pass');
+  aliceClient.send({ type: 'chat', text: '  房间号 123456  ' });
+  const chatMsg = await aliceClient.take((message) => message.type === 'chat');
+  assert(chatMsg.type === 'chat');
+  assert.equal(chatMsg.message.senderId, alice.id);
+  assert.equal(chatMsg.message.senderName, 'Alice');
+  assert.equal(chatMsg.message.text, '房间号 123456');
+
+  // 未验证访客收不到聊天广播
+  assert.equal(
+    guest.messages.some((message) => message.type === 'chat'),
+    false,
+  );
+
+  // 新加入成员在 joined 回执中收到历史消息
+  const bobClient = await f.client();
+  assert(bobClient.welcome.type === 'welcome');
+  assert.deepEqual(bobClient.welcome.messages, []);
+  const bob = await join(bobClient, 'Bob', 'chat-pass');
+  assert.equal(bob.messages?.length, 1);
+  assert.equal(bob.messages?.[0]?.text, '房间号 123456');
+
+  // 空消息被拒绝
+  bobClient.send({ type: 'chat', text: '   ' });
+  const invalid = await bobClient.take((message) => message.type === 'error');
+  assert(invalid.type === 'error' && invalid.code === 'INVALID_MESSAGE');
+
+  // 5 秒内超过 5 条触发限流但不踢出语音房间
+  for (let i = 1; i <= 5; i++) {
+    bobClient.send({ type: 'chat', text: `第 ${i} 条` });
+    await bobClient.take((message) => message.type === 'chat');
+  }
+  bobClient.send({ type: 'chat', text: '第 6 条被限流' });
+  const limited = await bobClient.take((message) => message.type === 'error');
+  assert(limited.type === 'error' && limited.code === 'RATE_LIMITED');
+  assert.equal(f.app.snapshot().members.length, 2);
+});
+
+test('屏幕共享由服务端裁决单人资格，支持按需观看、中途加入同步及断线自动清理', async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+
+  const aClient = await f.client();
+  const bClient = await f.client();
+  const alice = await join(aClient, 'Alice');
+  const bob = await join(bClient, 'Bob');
+
+  // Alice 开始共享（含声音）
+  aClient.send({ type: 'share-start', hasAudio: true });
+  const started = await bClient.take(
+    (message) =>
+      message.type === 'room' &&
+      message.room.screenShare?.sharerId === alice.id,
+  );
+  assert(started.type === 'room');
+  assert.equal(started.room.screenShare?.hasAudio, true);
+  assert.deepEqual(started.room.screenShare?.watchers, []);
+
+  // Bob 同时尝试抢占共享会被 SHARE_BUSY 拒绝
+  bClient.send({ type: 'share-start', hasAudio: false });
+  const busy = await bClient.take((message) => message.type === 'error');
+  assert(busy.type === 'error' && busy.code === 'SHARE_BUSY');
+
+  // Bob 按需点击观看 -> watchers 包含 Bob
+  bClient.send({ type: 'share-watch', watching: true });
+  const watching = await aClient.take(
+    (message) =>
+      message.type === 'room' &&
+      Boolean(message.room.screenShare?.watchers.includes(bob.id)),
+  );
+  assert(watching.type === 'room');
+
+  // 新成员 Charlie 中途加入应直接看到当前共享状态
+  const cClient = await f.client();
+  const charlie = await join(cClient, 'Charlie');
+  assert.equal(charlie.room.screenShare?.sharerId, alice.id);
+  assert.deepEqual(charlie.room.screenShare?.watchers, [bob.id]);
+
+  // Bob 停止观看 -> watchers 变空
+  bClient.send({ type: 'share-watch', watching: false });
+  const unwatched = await aClient.take(
+    (message) =>
+      message.type === 'room' &&
+      message.room.screenShare?.watchers.length === 0,
+  );
+  assert(unwatched.type === 'room');
+
+  // Alice 意外断线 -> 服务端自动清理共享状态
+  aClient.socket.terminate();
+  const cleared = await bClient.take(
+    (message) => message.type === 'room' && message.room.screenShare === null,
+  );
+  assert(cleared.type === 'room');
+});

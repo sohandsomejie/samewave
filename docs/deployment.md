@@ -71,6 +71,6 @@ docker compose up -d
 ### 云主机（NAT / EIP）与配额避坑
 
 - **1:1 NAT 映射**：阿里云 / 腾讯云 / AWS 等云主机通常网卡上只有私网 IP，`TURN_PUBLIC_IP` 需写成 `公网IP/私网IP`（例如 `203.0.113.10/172.16.0.10`）；如果服务器有多张网卡（如 Docker 网桥、组网虚拟网卡），建议显式追加 `--listening-ip=<私网IP>` 和 `--relay-ip=<私网IP>`，避免 coturn 自动绑定多余网卡。
-- **避免 `486 Allocation Bandwidth Quota Reached`**：coturn 同时设置 `--max-bps` 与非零 `--bps-capacity` 时，会按 `bps-capacity / max-bps` 预扣全局并发分配上限（例如 `2000000 / 500000 = 4`，5 人房第 5 条分配即被拒绝）。模板默认采用 `--max-bps=100000`（单路约 800 kbps，远超 Opus 语音）+ `--bps-capacity=0`，并通过 `--user-quota=40` 与 `--total-quota=160` 控制总分配数。
+- **避免 `486 Allocation Bandwidth Quota Reached`**：coturn 同时设置 `--max-bps` 与非零 `--bps-capacity` 时，会按 `bps-capacity / max-bps` 预扣全局并发分配上限（例如 `2000000 / 500000 = 4`，5 人房第 5 条分配即被拒绝）。模板默认采用 `--max-bps=750000`（单路约 6 Mbps，可同时承载 1080p 30/60fps 屏幕共享与 Opus 语音）+ `--bps-capacity=0`，并通过 `--user-quota=40` 与 `--total-quota=160` 控制总分配数。
 - **SSRF 防护**：模板默认拒绝向回环、RFC1918 私网、CGNAT（`100.64.0.0/10`）、链路本地与 IPv6 私网中继；日志中出现 `A peer IP 192.168.x.x denied` 属于浏览器上报局域网候选时的正常拦截，不影响公网直连或中继。
 - **TURN/TLS**：模板默认关闭 TLS/DTLS 监听（浏览器 WebRTC 媒体本身已强制 DTLS-SRTP 端到端加密）。若目标网络屏蔽普通 `3478` 端口，可另行配置证书启用 `turns:`（`5349/TCP` 或独立 `443/TCP`）。
