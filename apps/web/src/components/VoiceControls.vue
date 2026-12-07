@@ -1,0 +1,187 @@
+<script setup lang="ts">
+import { computed } from 'vue';
+import AppIcon from './AppIcon.vue';
+import type { SharingState } from '../features/room/types';
+
+const props = defineProps<{
+  phase: 'idle' | 'joining' | 'joined';
+  joiningText?: string;
+  nickname: string;
+  muted: boolean;
+  deafened: boolean;
+  sharing: SharingState;
+  connectionIssue: boolean;
+  sharingAvailable?: boolean;
+  statusText?: string;
+  forceRelay?: boolean;
+  hasRelayConnection?: boolean;
+  localInputLevel?: number;
+  memberCount: number;
+}>();
+
+const emit = defineEmits<{
+  join: [];
+  toggleMute: [];
+  toggleDeafen: [];
+  openSettings: [];
+  leave: [];
+}>();
+
+const joined = computed(() => props.phase === 'joined');
+const micLabel = computed(() =>
+  props.muted ? '打开麦克风 (M)' : '关闭麦克风 (M)',
+);
+const deafenLabel = computed(() =>
+  props.deafened ? '取消耳机静音' : '耳机静音（屏蔽所有声音）',
+);
+const settingsActive = computed(
+  () => Boolean(props.forceRelay) || Boolean(props.hasRelayConnection),
+);
+const micSpeaking = computed(
+  () => !props.muted && (props.localInputLevel ?? 0) > 0.03,
+);
+</script>
+
+<template>
+  <div class="voice-dock-wrap">
+    <section
+      class="voice-dock"
+      :class="{ 'is-joined': joined, 'has-issue': connectionIssue }"
+      aria-label="语音控制栏"
+    >
+      <template v-if="joined">
+        <div class="dock-self">
+          <span
+            class="dock-status-dot"
+            :class="{
+              'is-issue': connectionIssue,
+              'is-muted': muted && !connectionIssue,
+            }"
+          />
+          <div class="dock-self-copy">
+            <strong :title="nickname">{{ nickname }}</strong>
+            <span>{{
+              connectionIssue
+                ? '连接中断'
+                : deafened
+                  ? '耳机已静音'
+                  : muted
+                    ? '麦克风已关闭'
+                    : (statusText ?? '语音已连接')
+            }}</span>
+          </div>
+        </div>
+
+        <div class="dock-actions">
+          <button
+            type="button"
+            class="dock-btn"
+            :class="{ 'is-danger': muted, 'is-live': micSpeaking }"
+            :aria-label="micLabel"
+            :title="micLabel"
+            :aria-pressed="muted"
+            @click="emit('toggleMute')"
+          >
+            <AppIcon :name="muted ? 'mic-off' : 'mic'" :size="19" />
+            <span class="dock-btn-label">{{
+              muted ? '已闭麦' : '麦克风'
+            }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="dock-btn"
+            :class="{ 'is-danger': deafened }"
+            :aria-label="deafenLabel"
+            :title="deafenLabel"
+            :aria-pressed="deafened"
+            @click="emit('toggleDeafen')"
+          >
+            <AppIcon
+              :name="deafened ? 'headphones-off' : 'headphones'"
+              :size="19"
+            />
+            <span class="dock-btn-label">{{
+              deafened ? '已静音' : '耳机'
+            }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="dock-btn"
+            aria-label="屏幕共享即将开放"
+            title="屏幕共享即将开放"
+            disabled
+          >
+            <AppIcon name="monitor" :size="19" />
+            <span class="dock-btn-label">共享</span>
+          </button>
+
+          <button
+            type="button"
+            class="dock-btn"
+            :class="{ 'is-relay': settingsActive }"
+            aria-label="音频与网络设置"
+            title="音频与网络设置"
+            @click="emit('openSettings')"
+          >
+            <AppIcon name="sliders" :size="19" />
+            <span class="dock-btn-label">{{
+              forceRelay ? '强制中继' : '设置'
+            }}</span>
+          </button>
+
+          <span class="dock-divider" aria-hidden="true" />
+
+          <button
+            type="button"
+            class="dock-btn dock-leave"
+            aria-label="离开语音"
+            title="离开语音"
+            @click="emit('leave')"
+          >
+            <AppIcon name="phone-end" :size="19" />
+            <span class="dock-btn-label">离开</span>
+          </button>
+        </div>
+      </template>
+
+      <template v-else>
+        <div class="dock-idle-copy">
+          <span
+            class="status-dot"
+            :class="{ 'is-neutral': memberCount === 0 }"
+          />
+          <span>{{
+            memberCount > 0
+              ? `${memberCount} 位朋友在语音里，随时加入`
+              : '房间已就绪，点击加入开始语音'
+          }}</span>
+        </div>
+        <div class="dock-actions">
+          <button
+            type="button"
+            class="dock-btn"
+            :class="{ 'is-relay': forceRelay }"
+            aria-label="音频与网络设置"
+            title="音频与网络设置"
+            @click="emit('openSettings')"
+          >
+            <AppIcon name="sliders" :size="18" />
+            <span class="dock-btn-label">设置</span>
+          </button>
+          <button
+            type="button"
+            class="button button-primary dock-join"
+            :disabled="phase === 'joining'"
+            @click="emit('join')"
+          >
+            <AppIcon name="headphones" :size="18" />{{
+              phase === 'joining' ? (joiningText ?? '正在加入…') : '加入语音'
+            }}
+          </button>
+        </div>
+      </template>
+    </section>
+  </div>
+</template>

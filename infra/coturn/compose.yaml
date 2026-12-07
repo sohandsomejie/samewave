@@ -1,0 +1,38 @@
+name: samewave-turn
+
+services:
+  coturn:
+    image: ${TURN_IMAGE:-coturn/coturn:4.6.3-alpine}
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --log-file=stdout
+      - --fingerprint
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:?Set TURN_SECRET in .env}
+      - --realm=${TURN_REALM:?Set TURN_REALM in .env}
+      - --external-ip=${TURN_PUBLIC_IP:?Set TURN_PUBLIC_IP in .env}
+      - --listening-port=3478
+      - --min-port=49160
+      - --max-port=${TURN_MAX_PORT:-49360}
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --no-multicast-peers
+      - --no-tcp-relay
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=::1
+      - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --user-quota=40
+      - --total-quota=160
+      # 单路 100 KB/s（约 800 kbps，远超 Opus 语音需求）；
+      # bps-capacity 保持 0，避免 coturn 按 bps-capacity / max-bps 预扣并发分配数导致 486 报错。
+      - --max-bps=100000
+      - --bps-capacity=0

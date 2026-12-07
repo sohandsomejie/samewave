@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <rect
+    x="1"
+    y="1"
+    width="30"
+    height="30"
+    rx="9"
+    fill="#332647"
+    stroke="#6a5485"
+  />
+  <path
+    d="M7 14v4M11 10v12M16 7v18M21 10v12M25 14v4"
+    stroke="#d4c1ff"
+    stroke-width="2.2"
+    stroke-linecap="round"
+  />
+</svg>

@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm test
+      - run: docker compose config --quiet
+      - name: Validate coturn compose template
+        env:
+          TURN_PUBLIC_IP: 203.0.113.10
+          TURN_REALM: turn.example.com
+          TURN_SECRET: ci-placeholder-secret-at-least-32-chars
+        run: docker compose -f infra/coturn/compose.yaml config --quiet
