@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@samewave/shared": "workspace:*",
+    "@sapphi-red/web-noise-suppressor": "^0.4.2",
     "vue": "3.5.46"
   },
   "devDependencies": {

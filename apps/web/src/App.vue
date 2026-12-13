@@ -66,27 +66,43 @@ async function copyRoomLink() {
   }
 }
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  return Boolean(
+    el &&
+    (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) ||
+      el.isContentEditable),
+  );
+}
+
 function handleKeydown(event: KeyboardEvent) {
-  if (
-    !joined.value ||
-    modal.value !== null ||
-    event.repeat ||
-    event.metaKey ||
-    event.ctrlKey ||
-    event.altKey
-  )
+  if (!joined.value || modal.value !== null || event.repeat) return;
+  if (isEditableTarget(event.target)) return;
+  if (room.inputMode.value === 'ptt') {
+    if (event.code === room.pttKey.value) {
+      event.preventDefault();
+      room.pressPtt();
+    }
     return;
-  const target = event.target as HTMLElement | null;
-  if (
-    target &&
-    (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
-      target.isContentEditable)
-  )
-    return;
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.key === 'm' || event.key === 'M') {
     event.preventDefault();
     room.toggleMute();
   }
+}
+
+function handleKeyup(event: KeyboardEvent) {
+  if (room.inputMode.value !== 'ptt') return;
+  if (event.code === room.pttKey.value) room.releasePtt();
+}
+
+function handleWindowBlur() {
+  room.releasePtt(true);
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState === 'hidden') room.releasePtt(true);
 }
 
 function toggleChatPanel() {
@@ -106,9 +122,15 @@ watch(
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('keyup', handleKeyup);
+  window.addEventListener('blur', handleWindowBlur);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
 });
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('keyup', handleKeyup);
+  window.removeEventListener('blur', handleWindowBlur);
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
 });
 </script>
 
@@ -252,6 +274,9 @@ onBeforeUnmount(() => {
           :nickname="room.nickname.value"
           :muted="room.muted.value"
           :deafened="room.deafened.value"
+          :input-mode="room.inputMode.value"
+          :ptt-key-label="room.pttKeyLabel.value"
+          :ptt-active="room.pttActive.value"
           :sharing="room.sharingState.value"
           :sharer-name="room.sharerName.value"
           :sharing-available="room.canScreenShare.value"
@@ -263,6 +288,8 @@ onBeforeUnmount(() => {
           :member-count="room.members.value.length"
           @join="requestJoin"
           @toggle-mute="room.toggleMute"
+          @press-ptt="room.pressPtt"
+          @release-ptt="room.releasePtt()"
           @toggle-deafen="room.toggleDeafen"
           @start-share="room.startScreenShare"
           @stop-share="room.stopScreenShare"
@@ -401,6 +428,16 @@ onBeforeUnmount(() => {
       v-if="modal === 'stats'"
       :joined="joined"
       :muted="room.muted.value"
+      :input-mode="room.inputMode.value"
+      :ptt-key-label="room.pttKeyLabel.value"
+      :sound-effects-enabled="room.soundEffectsEnabled.value"
+      :ai-noise-suppression="room.aiNoiseSuppression.value"
+      :ai-denoise-active="room.aiDenoiseActive.value"
+      :noise-gate-enabled="room.noiseGateEnabled.value"
+      :noise-gate-threshold-db="room.noiseGateThresholdDb.value"
+      :auto-gain-control="room.autoGainControl.value"
+      :local-input-db="room.localInputDb.value"
+      :noise-gate-open="room.noiseGateOpen.value"
       :audio-inputs="room.audioInputs.value"
       :selected-mic-id="room.selectedMicId.value"
       :active-mic-label="room.activeMicLabel.value"
@@ -414,6 +451,13 @@ onBeforeUnmount(() => {
       @close="modal = null"
       @select-mic="room.selectMicrophone"
       @refresh-devices="room.refreshAudioDevices"
+      @set-input-mode="room.setInputMode"
+      @set-ptt-key="room.setPttKey"
+      @set-sound-effects="room.setSoundEffectsEnabled"
+      @set-ai-noise-suppression="room.setAiNoiseSuppression"
+      @set-noise-gate-enabled="room.setNoiseGateEnabled"
+      @set-noise-gate-threshold-db="room.setNoiseGateThresholdDb"
+      @set-auto-gain-control="room.setAutoGainControl"
       @set-screen-quality="room.setScreenQuality"
       @set-force-relay="room.setForceRelay"
       @start-preview="room.startMicPreview"

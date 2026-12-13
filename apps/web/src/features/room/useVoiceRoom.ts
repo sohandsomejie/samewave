@@ -28,18 +28,38 @@ import {
   savePasscode,
 } from '../profile/passcodeStorage';
 import {
+  clampNoiseGateDb,
+  formatPttKeyLabel,
+  loadAiNoiseSuppression,
+  loadAutoGainControl,
+  loadInputMode,
   loadMicDeviceId,
+  loadNoiseGateEnabled,
+  loadNoiseGateThresholdDb,
   loadPeerVolumes,
+  loadPttKey,
+  loadSoundEffectsEnabled,
+  saveAiNoiseSuppression,
+  saveAutoGainControl,
+  saveInputMode,
   saveMicDeviceId,
+  saveNoiseGateEnabled,
+  saveNoiseGateThresholdDb,
   savePeerVolumes,
+  savePttKey,
+  saveSoundEffectsEnabled,
 } from '../profile/audioStorage';
+import type { VoiceInputMode } from '../profile/audioStorage';
 import { loadForceRelay, saveForceRelay } from '../profile/relayStorage';
+import type { MicAudioProcessor } from './micAudioProcessor';
 import {
   getScreenQualityPreset,
   loadScreenQuality,
   saveScreenQuality,
 } from './screenShareQuality';
 import type { ScreenShareQualityId } from './screenShareQuality';
+import { disposeRoomSound, playRoomSound } from './soundEffects';
+import type { RoomSoundCue } from './soundEffects';
 import type {
   AudioDeviceOption,
   PeerConnectionDetail,
@@ -84,6 +104,18 @@ export function useVoiceRoom() {
   const joinProgress = ref('正在连接房间…');
   const muted = ref(false);
   const deafened = ref(false);
+  const inputMode = ref<VoiceInputMode>(loadInputMode());
+  const pttKey = ref(loadPttKey());
+  const pttKeyLabel = computed(() => formatPttKeyLabel(pttKey.value));
+  const pttActive = ref(false);
+  const soundEffectsEnabled = ref(loadSoundEffectsEnabled());
+  const aiNoiseSuppression = ref(loadAiNoiseSuppression());
+  const aiDenoiseActive = ref(false);
+  const noiseGateEnabled = ref(loadNoiseGateEnabled());
+  const noiseGateThresholdDb = ref(loadNoiseGateThresholdDb());
+  const autoGainControl = ref(loadAutoGainControl());
+  const localInputDb = ref(-90);
+  const noiseGateOpen = ref(true);
   const audioInputs = ref<AudioDeviceOption[]>([]);
   const selectedMicId = ref(loadMicDeviceId());
   const activeMicLabel = ref('');
@@ -118,12 +150,16 @@ export function useVoiceRoom() {
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
   let localStream: MediaStream | null = null;
+  let audioProcessor: MicAudioProcessor | null = null;
+  let audioProcessorGeneration = 0;
   let microphoneRequest: AbortController | null = null;
   let iceServers: IceServerConfig[] = [];
   let activePasscode = savedPasscode.value;
   let speaking = false;
   let lastSoundAt = 0;
   let mutedBeforeDeafen = false;
+  let knownRemoteIds = new Set<string>();
+  let pttReleaseTimer: ReturnType<typeof setTimeout> | undefined;
   let previewContext: AudioContext | null = null;
   let previewTimer: ReturnType<typeof setInterval> | undefined;
   let previewLevel: number | null = null;
@@ -193,6 +229,119 @@ export function useVoiceRoom() {
     socket.send(JSON.stringify(message));
     return true;
   }
+  function getOutboundStream(): MediaStream | null {
+    return audioProcessor?.outputStream ?? localStream;
+  }
+  function setMicTracksEnabled(enabled: boolean) {
+    for (const track of localStream?.getAudioTracks() ?? [])
+      track.enabled = enabled;
+    if (audioProcessor) audioProcessor.outputTrack.enabled = enabled;
+  }
+  function destroyAudioProcessor() {
+    ++audioProcessorGeneration;
+    if (audioProcessor) {
+      audioProcessor.destroy();
+      audioProcessor = null;
+    }
+    aiDenoiseActive.value = false;
+    noiseGateOpen.value = true;
+    localInputDb.value = -90;
+  }
+  async function syncAudioProcessing(): Promise<void> {
+    if (
+      disposed ||
+      phase.value !== 'joined' ||
+      !localStream ||
+      typeof AudioContext === 'undefined' ||
+      typeof AudioWorkletNode === 'undefined'
+    )
+      return;
+
+    const needsProcessor = aiNoiseSuppression.value || noiseGateEnabled.value;
+
+    if (!needsProcessor) {
+      if (audioProcessor) {
+        const rawTrack = localStream.getAudioTracks()[0];
+        if (rawTrack) {
+          rawTrack.enabled = !muted.value;
+          await Promise.all(
+            [...peers.values()].map((entry) =>
+              entry.peer.replaceAudioTrack(rawTrack),
+            ),
+          );
+        }
+        destroyAudioProcessor();
+      }
+      return;
+    }
+
+    if (audioProcessor) {
+      await audioProcessor.updateConfig({
+        aiNoiseSuppression: aiNoiseSuppression.value,
+        noiseGateEnabled: noiseGateEnabled.value,
+        noiseGateThresholdDb: noiseGateThresholdDb.value,
+      });
+      aiDenoiseActive.value = audioProcessor.aiActive();
+      if (!noiseGateEnabled.value) noiseGateOpen.value = true;
+      return;
+    }
+
+    const generation = ++audioProcessorGeneration;
+    const rawStream = localStream;
+    try {
+      const { createMicAudioProcessor } = await import('./micAudioProcessor');
+      if (
+        generation !== audioProcessorGeneration ||
+        disposed ||
+        phase.value !== 'joined' ||
+        localStream !== rawStream
+      )
+        return;
+
+      const processor = await createMicAudioProcessor(
+        rawStream,
+        {
+          aiNoiseSuppression: aiNoiseSuppression.value,
+          noiseGateEnabled: noiseGateEnabled.value,
+          noiseGateThresholdDb: noiseGateThresholdDb.value,
+        },
+        (sample) => {
+          if (disposed || audioProcessor !== processor) return;
+          if (muted.value) {
+            localInputDb.value = -90;
+            localInputLevel.value = 0;
+            noiseGateOpen.value = false;
+            return;
+          }
+          localInputDb.value = sample.db;
+          localInputLevel.value = sample.level;
+          noiseGateOpen.value = sample.open;
+        },
+      );
+
+      if (
+        generation !== audioProcessorGeneration ||
+        disposed ||
+        phase.value !== 'joined' ||
+        localStream !== rawStream
+      ) {
+        processor.destroy();
+        return;
+      }
+
+      audioProcessor = processor;
+      processor.outputTrack.enabled = !muted.value;
+      aiDenoiseActive.value = processor.aiActive();
+      await Promise.all(
+        [...peers.values()].map((entry) =>
+          entry.peer.replaceAudioTrack(processor.outputTrack),
+        ),
+      );
+    } catch {
+      /* 浏览器不支持或初始化失败时静默保持原生麦克风轨道，不影响语音通话。 */
+      aiDenoiseActive.value = false;
+    }
+  }
   function stopMicPreview() {
     clearInterval(previewTimer);
     previewTimer = undefined;
@@ -203,6 +352,7 @@ export function useVoiceRoom() {
   }
   function startMicPreview() {
     stopMicPreview();
+    if (audioProcessor) return;
     if (!localStream || disposed || typeof AudioContext === 'undefined') return;
     try {
       const ctx = new AudioContext();
@@ -228,6 +378,10 @@ export function useVoiceRoom() {
         const normalized = Math.min(1, rms * 4.5);
         previewLevel = normalized;
         localInputLevel.value = normalized;
+        localInputDb.value = Math.max(
+          -90,
+          Math.min(0, Math.round(20 * Math.log10(rms + 1e-5) * 10) / 10),
+        );
       }, 80);
     } catch {
       /* 忽略受限环境的本地电平预览初始化失败，保持通话不受影响。 */
@@ -337,6 +491,15 @@ export function useVoiceRoom() {
     syncScreenSenders();
   }
 
+  function playCue(cue: RoomSoundCue) {
+    if (!soundEffectsEnabled.value || deafened.value || disposed) return;
+    playRoomSound(cue);
+  }
+  function clearPttReleaseTimer() {
+    clearTimeout(pttReleaseTimer);
+    pttReleaseTimer = undefined;
+  }
+
   function closePeers() {
     for (const entry of peers.values()) {
       entry.peer.close();
@@ -346,13 +509,17 @@ export function useVoiceRoom() {
     peers.clear();
     peerStates.value = {};
     locallyMutedPeers.value = {};
+    knownRemoteIds = new Set();
     clearRemoteScreen();
     playbackBlocked.value = false;
   }
   function releaseMedia() {
+    clearPttReleaseTimer();
+    pttActive.value = false;
     stopLocalScreenTracks();
     clearRemoteScreen();
     stopMicPreview();
+    destroyAudioProcessor();
     clearIceRefreshTimers();
     iceExpiresAt.value = null;
     microphoneRequest?.abort();
@@ -381,7 +548,23 @@ export function useVoiceRoom() {
     clearTimeout(pending.timer);
     pending.reject(new Error(reason));
   }
-  function applyRoom(room: RoomSnapshot) {
+  function applyRoom(room: RoomSnapshot, notifyPresence = false) {
+    const nextRemoteIds = new Set(
+      room.members
+        .filter((member) => member.id !== selfId.value)
+        .map((member) => member.id),
+    );
+    if (notifyPresence && phase.value === 'joined' && selfId.value) {
+      let joinedAny = false;
+      let leftAny = false;
+      for (const id of nextRemoteIds)
+        if (!knownRemoteIds.has(id)) joinedAny = true;
+      for (const id of knownRemoteIds)
+        if (!nextRemoteIds.has(id)) leftAny = true;
+      if (joinedAny) playCue('join');
+      else if (leftAny) playCue('leave');
+    }
+    knownRemoteIds = nextRemoteIds;
     participants.value = room.members;
     syncPeers();
     applyScreenShare(room.screenShare ?? null);
@@ -415,10 +598,12 @@ export function useVoiceRoom() {
       audio.autoplay = true;
       let entry: PeerEntry;
       const active = () => peers.get(id) === entry;
+      const outbound = getOutboundStream();
+      if (!outbound) continue;
       const peer = new VoicePeer({
         selfId: selfId.value,
         peerId: id,
-        stream: localStream,
+        stream: outbound,
         iceServers,
         iceTransportPolicy: forceRelay.value ? 'relay' : 'all',
         onSignal: (data) => {
@@ -566,7 +751,7 @@ export function useVoiceRoom() {
           } else syncPeers();
         } else if (message.type === 'pong') {
           /* 应用层心跳回执，仅用于保持反向代理与弱网长连接活跃。 */
-        } else if (message.type === 'room') applyRoom(message.room);
+        } else if (message.type === 'room') applyRoom(message.room, true);
         else if (message.type === 'chat') {
           if (
             !chatMessages.value.some((item) => item.id === message.message.id)
@@ -655,12 +840,19 @@ export function useVoiceRoom() {
       sampling = true;
       try {
         const entry = muted.value ? undefined : peers.values().next().value;
-        const level = entry ? await entry.peer.localAudioLevel() : 0;
+        const level = audioProcessor
+          ? muted.value || !noiseGateOpen.value
+            ? 0
+            : localInputLevel.value
+          : entry
+            ? await entry.peer.localAudioLevel()
+            : 0;
         if (ticket !== operation || phase.value !== 'joined') return;
         if (entry && ![...peers.values()].includes(entry)) return;
-        if (previewLevel === null)
+        if (!audioProcessor && previewLevel === null)
           localInputLevel.value = muted.value ? 0 : level;
-        if (!muted.value && level > 0.025) lastSoundAt = Date.now();
+        const threshold = audioProcessor ? 0.14 : 0.025;
+        if (!muted.value && level > threshold) lastSoundAt = Date.now();
         const active =
           Boolean(entry) && !muted.value && Date.now() - lastSoundAt < 300;
         if (active !== speaking) {
@@ -721,7 +913,8 @@ export function useVoiceRoom() {
     phase.value = 'joining';
     joinProgress.value = '正在连接房间…';
     nickname.value = trimmedName;
-    muted.value = initiallyMuted;
+    muted.value = inputMode.value === 'ptt' ? true : initiallyMuted;
+    pttActive.value = false;
     try {
       await connect();
       if (ticket !== operation) return false;
@@ -742,7 +935,7 @@ export function useVoiceRoom() {
                 : {}),
               echoCancellation: true,
               noiseSuppression: true,
-              autoGainControl: true,
+              autoGainControl: autoGainControl.value,
             },
             video: false,
           }),
@@ -767,7 +960,12 @@ export function useVoiceRoom() {
         savePasscode(trimmedPasscode);
       }
       startMonitoring();
-      notify('已加入语音房间。');
+      void syncAudioProcessing();
+      notify(
+        inputMode.value === 'ptt'
+          ? `已加入语音房间（按键说话模式，按住 ${pttKeyLabel.value} 说话）。`
+          : '已加入语音房间。',
+      );
       return true;
     } catch (reason) {
       if (ticket !== operation) return false;
@@ -804,23 +1002,200 @@ export function useVoiceRoom() {
     notify('已离开语音，随时回来。');
   }
   function toggleMute() {
-    if (phase.value !== 'joined') return;
+    if (phase.value !== 'joined' || inputMode.value === 'ptt') return;
     muted.value = !muted.value;
     if (!muted.value && deafened.value) {
       deafened.value = false;
       applyAllAudioOutputs();
     }
-    for (const track of localStream?.getAudioTracks() ?? [])
-      track.enabled = !muted.value;
+    setMicTracksEnabled(!muted.value);
     if (muted.value) {
       speaking = false;
       localInputLevel.value = 0;
+      localInputDb.value = -90;
     }
     send({ type: 'state', muted: muted.value, speaking });
+  }
+  function setInputMode(mode: VoiceInputMode) {
+    if (inputMode.value === mode) return;
+    clearPttReleaseTimer();
+    pttActive.value = false;
+    inputMode.value = mode;
+    saveInputMode(mode);
+    if (phase.value !== 'joined') return;
+    if (mode === 'ptt') {
+      muted.value = true;
+      speaking = false;
+      localInputLevel.value = 0;
+      localInputDb.value = -90;
+      setMicTracksEnabled(false);
+      send({ type: 'state', muted: true, speaking: false });
+      notify(`已切换为按键说话，按住 ${pttKeyLabel.value} 说话。`);
+    } else {
+      if (!deafened.value) {
+        muted.value = false;
+        setMicTracksEnabled(true);
+        send({ type: 'state', muted: false, speaking: false });
+      }
+      notify('已切换为自由麦模式。');
+    }
+  }
+  function setPttKey(code: string) {
+    const trimmed = code.trim();
+    if (!trimmed || trimmed === pttKey.value) return;
+    releasePtt(true);
+    pttKey.value = trimmed;
+    savePttKey(trimmed);
+    notify(`按键说话快捷键已设为 ${formatPttKeyLabel(trimmed)}。`);
+  }
+  function setSoundEffectsEnabled(enabled: boolean) {
+    if (soundEffectsEnabled.value === enabled) return;
+    soundEffectsEnabled.value = enabled;
+    saveSoundEffectsEnabled(enabled);
+    if (enabled) playRoomSound('join');
+  }
+  function setAiNoiseSuppression(enabled: boolean) {
+    if (aiNoiseSuppression.value === enabled) return;
+    aiNoiseSuppression.value = enabled;
+    saveAiNoiseSuppression(enabled);
+    if (phase.value === 'joined') {
+      void syncAudioProcessing();
+      notify(
+        enabled ? '已开启 AI 智能降噪（RNNoise）。' : '已关闭 AI 智能降噪。',
+      );
+    }
+  }
+  function setNoiseGateEnabled(enabled: boolean) {
+    if (noiseGateEnabled.value === enabled) return;
+    noiseGateEnabled.value = enabled;
+    saveNoiseGateEnabled(enabled);
+    if (!enabled) noiseGateOpen.value = true;
+    if (phase.value === 'joined') void syncAudioProcessing();
+  }
+  function setNoiseGateThresholdDb(db: number) {
+    const clamped = clampNoiseGateDb(db);
+    if (noiseGateThresholdDb.value === clamped) return;
+    noiseGateThresholdDb.value = clamped;
+    saveNoiseGateThresholdDb(clamped);
+    if (phase.value === 'joined') void syncAudioProcessing();
+  }
+  async function recaptureMicrophone(
+    deviceId: string,
+    useExactDevice: boolean,
+    successNotice?: string,
+  ): Promise<boolean> {
+    if (phase.value !== 'joined' || !localStream) return true;
+    if (!navigator.mediaDevices?.getUserMedia) return false;
+    const wasPreviewing = previewContext !== null;
+    try {
+      const nextStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          ...(deviceId
+            ? {
+                deviceId: useExactDevice
+                  ? { exact: deviceId }
+                  : { ideal: deviceId },
+              }
+            : {}),
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: autoGainControl.value,
+        },
+        video: false,
+      });
+      const nextTrack = nextStream.getAudioTracks()[0];
+      if (!nextTrack) {
+        nextStream.getTracks().forEach((track) => track.stop());
+        notify('所选设备没有可用的音频轨道。');
+        return false;
+      }
+      const previousStream = localStream;
+      localStream = nextStream;
+      bindLocalTrack(nextTrack);
+      if (audioProcessor) {
+        audioProcessor.replaceSourceStream(nextStream);
+        audioProcessor.outputTrack.enabled = !muted.value;
+      } else {
+        const replacements = await Promise.all(
+          [...peers.values()].map((entry) =>
+            entry.peer.replaceAudioTrack(nextTrack),
+          ),
+        );
+        if (replacements.some((ok) => !ok)) {
+          closePeers();
+          syncPeers();
+        }
+      }
+      for (const track of previousStream.getTracks()) {
+        track.onended = null;
+        track.onmute = null;
+        track.onunmute = null;
+        track.stop();
+      }
+      if (wasPreviewing) startMicPreview();
+      void refreshAudioDevices();
+      if (successNotice) notify(successNotice);
+      else
+        notify(
+          `已切换麦克风${nextTrack.label ? `：${nextTrack.label}` : ''}。`,
+        );
+      return true;
+    } catch (reason) {
+      notify(mediaError(reason));
+      return false;
+    }
+  }
+  async function setAutoGainControl(enabled: boolean): Promise<boolean> {
+    if (autoGainControl.value === enabled) return true;
+    autoGainControl.value = enabled;
+    saveAutoGainControl(enabled);
+    if (phase.value !== 'joined') return true;
+    return recaptureMicrophone(
+      selectedMicId.value,
+      false,
+      enabled
+        ? '已开启自动增益（AGC）。'
+        : '已关闭自动增益（AGC），可明显减少底噪与键盘声放大。',
+    );
+  }
+  function pressPtt() {
+    if (phase.value !== 'joined' || inputMode.value !== 'ptt') return;
+    clearPttReleaseTimer();
+    if (pttActive.value) return;
+    pttActive.value = true;
+    if (deafened.value) {
+      deafened.value = false;
+      applyAllAudioOutputs();
+    }
+    muted.value = false;
+    setMicTracksEnabled(true);
+    playCue('ptt-on');
+    send({ type: 'state', muted: false, speaking });
+  }
+  function releasePtt(immediate = false) {
+    if (!pttActive.value && !pttReleaseTimer) return;
+    clearPttReleaseTimer();
+    const finish = () => {
+      pttReleaseTimer = undefined;
+      if (!pttActive.value) return;
+      pttActive.value = false;
+      if (phase.value === 'joined' && inputMode.value === 'ptt') {
+        muted.value = true;
+        speaking = false;
+        localInputLevel.value = 0;
+        localInputDb.value = -90;
+        setMicTracksEnabled(false);
+        playCue('ptt-off');
+        send({ type: 'state', muted: true, speaking: false });
+      }
+    };
+    if (immediate) finish();
+    else pttReleaseTimer = setTimeout(finish, 220);
   }
   function toggleDeafen() {
     if (phase.value !== 'joined') return;
     if (!deafened.value) {
+      releasePtt(true);
       mutedBeforeDeafen = muted.value;
       deafened.value = true;
       applyAllAudioOutputs();
@@ -828,18 +1203,17 @@ export function useVoiceRoom() {
         muted.value = true;
         speaking = false;
         localInputLevel.value = 0;
-        for (const track of localStream?.getAudioTracks() ?? [])
-          track.enabled = false;
+        localInputDb.value = -90;
+        setMicTracksEnabled(false);
         send({ type: 'state', muted: true, speaking: false });
       }
       notify('已开启耳机静音，暂时不会听到房间声音。');
     } else {
       deafened.value = false;
       applyAllAudioOutputs();
-      if (!mutedBeforeDeafen && muted.value) {
+      if (inputMode.value !== 'ptt' && !mutedBeforeDeafen && muted.value) {
         muted.value = false;
-        for (const track of localStream?.getAudioTracks() ?? [])
-          track.enabled = true;
+        setMicTracksEnabled(true);
         send({ type: 'state', muted: false, speaking: false });
       }
       notify('已恢复耳机声音。');
@@ -877,51 +1251,7 @@ export function useVoiceRoom() {
     const trimmed = deviceId.trim();
     selectedMicId.value = trimmed;
     saveMicDeviceId(trimmed);
-    if (phase.value !== 'joined' || !localStream) return true;
-    if (!navigator.mediaDevices?.getUserMedia) return false;
-    const wasPreviewing = previewContext !== null;
-    try {
-      const nextStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          ...(trimmed ? { deviceId: { exact: trimmed } } : {}),
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
-      const nextTrack = nextStream.getAudioTracks()[0];
-      if (!nextTrack) {
-        nextStream.getTracks().forEach((track) => track.stop());
-        notify('所选设备没有可用的音频轨道。');
-        return false;
-      }
-      const previousStream = localStream;
-      localStream = nextStream;
-      bindLocalTrack(nextTrack);
-      const replacements = await Promise.all(
-        [...peers.values()].map((entry) =>
-          entry.peer.replaceAudioTrack(nextTrack),
-        ),
-      );
-      for (const track of previousStream.getTracks()) {
-        track.onended = null;
-        track.onmute = null;
-        track.onunmute = null;
-        track.stop();
-      }
-      if (replacements.some((ok) => !ok)) {
-        closePeers();
-        syncPeers();
-      }
-      if (wasPreviewing) startMicPreview();
-      void refreshAudioDevices();
-      notify(`已切换麦克风${nextTrack.label ? `：${nextTrack.label}` : ''}。`);
-      return true;
-    } catch (reason) {
-      notify(mediaError(reason));
-      return false;
-    }
+    return recaptureMicrophone(trimmed, Boolean(trimmed));
   }
   function sendChatMessage(text: string): boolean {
     if (phase.value !== 'joined') {
@@ -1285,6 +1615,7 @@ export function useVoiceRoom() {
     rejectJoin('页面已关闭。');
     closePeers();
     releaseMedia();
+    disposeRoomSound();
     socket?.close();
   });
   return {
@@ -1297,6 +1628,18 @@ export function useVoiceRoom() {
     forceRelay,
     muted,
     deafened,
+    inputMode,
+    pttKey,
+    pttKeyLabel,
+    pttActive,
+    soundEffectsEnabled,
+    aiNoiseSuppression,
+    aiDenoiseActive,
+    noiseGateEnabled,
+    noiseGateThresholdDb,
+    autoGainControl,
+    localInputDb,
+    noiseGateOpen,
     audioInputs,
     selectedMicId,
     activeMicLabel,
@@ -1329,6 +1672,15 @@ export function useVoiceRoom() {
     leave,
     toggleMute,
     toggleDeafen,
+    setInputMode,
+    setPttKey,
+    setSoundEffectsEnabled,
+    setAiNoiseSuppression,
+    setNoiseGateEnabled,
+    setNoiseGateThresholdDb,
+    setAutoGainControl,
+    pressPtt,
+    releasePtt,
     sendChatMessage,
     startScreenShare,
     setScreenQuality,

@@ -113,6 +113,12 @@
   color: var(--success);
 }
 
+.dock-btn.is-ptt-idle {
+  border-color: var(--accent-border);
+  background: rgba(143, 116, 248, 0.1);
+  color: var(--accent);
+}
+
 .dock-btn.is-danger {
   border-color: var(--danger-border);
   background: var(--danger-bg);

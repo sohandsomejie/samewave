@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import AppIcon from './AppIcon.vue';
+import type { VoiceInputMode } from '../features/profile/audioStorage';
 import type { SharingState } from '../features/room/types';
 
 const props = defineProps<{
@@ -9,6 +10,9 @@ const props = defineProps<{
   nickname: string;
   muted: boolean;
   deafened: boolean;
+  inputMode: VoiceInputMode;
+  pttKeyLabel: string;
+  pttActive: boolean;
   sharing: SharingState;
   sharerName?: string;
   connectionIssue: boolean;
@@ -23,6 +27,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   join: [];
   toggleMute: [];
+  pressPtt: [];
+  releasePtt: [];
   toggleDeafen: [];
   startShare: [];
   stopShare: [];
@@ -31,8 +37,13 @@ const emit = defineEmits<{
 }>();
 
 const joined = computed(() => props.phase === 'joined');
+const isPtt = computed(() => props.inputMode === 'ptt');
 const micLabel = computed(() =>
-  props.muted ? '打开麦克风 (M)' : '关闭麦克风 (M)',
+  isPtt.value
+    ? `按住 ${props.pttKeyLabel} 或按住此按钮说话`
+    : props.muted
+      ? '打开麦克风 (M)'
+      : '关闭麦克风 (M)',
 );
 const deafenLabel = computed(() =>
   props.deafened ? '取消耳机静音' : '耳机静音（屏蔽所有声音）',
@@ -75,15 +86,39 @@ const micSpeaking = computed(
                 ? '连接中断'
                 : deafened
                   ? '耳机已静音'
-                  : muted
-                    ? '麦克风已关闭'
-                    : (statusText ?? '语音已连接')
+                  : isPtt
+                    ? pttActive
+                      ? '按键说话中…'
+                      : `按键说话 · 按住 ${pttKeyLabel}`
+                    : muted
+                      ? '麦克风已关闭'
+                      : (statusText ?? '语音已连接')
             }}</span>
           </div>
         </div>
 
         <div class="dock-actions">
           <button
+            v-if="isPtt"
+            type="button"
+            class="dock-btn"
+            :class="{ 'is-live': pttActive, 'is-ptt-idle': !pttActive }"
+            :aria-label="micLabel"
+            :title="micLabel"
+            :aria-pressed="pttActive"
+            @pointerdown.prevent="emit('pressPtt')"
+            @pointerup="emit('releasePtt')"
+            @pointercancel="emit('releasePtt')"
+            @pointerleave="pttActive && emit('releasePtt')"
+          >
+            <AppIcon :name="pttActive ? 'mic' : 'mic-off'" :size="19" />
+            <span class="dock-btn-label">{{
+              pttActive ? '正在说话' : `按住 ${pttKeyLabel}`
+            }}</span>
+          </button>
+
+          <button
+            v-else
             type="button"
             class="dock-btn"
             :class="{ 'is-danger': muted, 'is-live': micSpeaking }"

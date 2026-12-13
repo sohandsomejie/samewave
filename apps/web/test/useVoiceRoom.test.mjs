@@ -599,3 +599,156 @@ test('屏幕共享仅向主动观看的成员推流并限制码率，停止观�
   assert.deepEqual(sentMessages.at(-1), { type: 'share-stop' });
   room.leave();
 });
+
+test('支持按键说话（PTT）模式切换、快捷键持久化、按住开麦/松开闭麦与提示音开关', async (t) => {
+  const track = {
+    kind: 'audio',
+    enabled: true,
+    onended: null,
+    stop: t.mock.fn(),
+  };
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+  const request = t.mock.fn(async () => stream);
+  const { room, storageMap } = mountRoom(t, request);
+
+  assert.equal(room.inputMode.value, 'voice');
+  assert.equal(room.pttKeyLabel.value, '空格');
+  assert.equal(room.soundEffectsEnabled.value, true);
+
+  assert.equal(await room.join('玩家1', false), true);
+  assert.equal(room.muted.value, false);
+  assert.equal(track.enabled, true);
+
+  // 切换到按键说话 -> 自动闭麦并持久化
+  room.setInputMode('ptt');
+  assert.equal(room.inputMode.value, 'ptt');
+  assert.equal(storageMap.get('samewave:input-mode'), 'ptt');
+  assert.equal(room.muted.value, true);
+  assert.equal(track.enabled, false);
+
+  // 修改快捷键为 KeyV
+  room.setPttKey('KeyV');
+  assert.equal(room.pttKey.value, 'KeyV');
+  assert.equal(room.pttKeyLabel.value, 'V');
+  assert.equal(storageMap.get('samewave:ptt-key'), 'KeyV');
+
+  // 按住说话 -> 开麦；立即松开 -> 恢复闭麦
+  room.pressPtt();
+  assert.equal(room.pttActive.value, true);
+  assert.equal(room.muted.value, false);
+  assert.equal(track.enabled, true);
+
+  room.releasePtt(true);
+  assert.equal(room.pttActive.value, false);
+  assert.equal(room.muted.value, true);
+  assert.equal(track.enabled, false);
+
+  // 关闭提示音并持久化
+  room.setSoundEffectsEnabled(false);
+  assert.equal(room.soundEffectsEnabled.value, false);
+  assert.equal(storageMap.get('samewave:sound-effects'), '0');
+
+  // 切回自由麦 -> 自动恢复开麦
+  room.setInputMode('voice');
+  assert.equal(room.inputMode.value, 'voice');
+  assert.equal(storageMap.has('samewave:input-mode'), false);
+  assert.equal(room.muted.value, false);
+  assert.equal(track.enabled, true);
+
+  room.leave();
+});
+
+test('支持 AI 降噪、人声门限阈值持久化与自动增益（AGC）热切换', async (t) => {
+  const track1 = {
+    kind: 'audio',
+    label: '桌面麦克风',
+    enabled: true,
+    muted: false,
+    onended: null,
+    onmute: null,
+    onunmute: null,
+    stop: t.mock.fn(),
+  };
+  const track2 = {
+    kind: 'audio',
+    label: '桌面麦克风',
+    enabled: true,
+    muted: false,
+    onended: null,
+    onmute: null,
+    onunmute: null,
+    stop: t.mock.fn(),
+  };
+  const capturedConstraints = [];
+  let callIdx = 0;
+  const request = t.mock.fn(async (constraints) => {
+    capturedConstraints.push(constraints);
+    const track = ++callIdx === 1 ? track1 : track2;
+    return { getTracks: () => [track], getAudioTracks: () => [track] };
+  });
+  const replaceTrack = t.mock.fn(async () => {});
+  class FakePeerConnection {
+    connectionState = 'connected';
+    signalingState = 'stable';
+    addTrack() {}
+    getSenders() {
+      return [{ track: track1, replaceTrack }];
+    }
+    close() {}
+  }
+  class FakeAudio {
+    autoplay = true;
+    srcObject = null;
+    volume = 1;
+    muted = false;
+    pause() {}
+    play() {
+      return Promise.resolve();
+    }
+  }
+  const { room, storageMap } = mountRoom(t, request, {
+    otherMembers: [
+      { id: 'peer-1', nickname: '好友A', muted: false, speaking: false },
+    ],
+    RTCPeerConnection: FakePeerConnection,
+    Audio: FakeAudio,
+  });
+
+  // 默认开启 AI 降噪、人声门限（-50dB）与 AGC
+  assert.equal(room.aiNoiseSuppression.value, true);
+  assert.equal(room.noiseGateEnabled.value, true);
+  assert.equal(room.noiseGateThresholdDb.value, -50);
+  assert.equal(room.autoGainControl.value, true);
+
+  assert.equal(await room.join('玩家', false), true);
+  assert.equal(capturedConstraints[0]?.audio?.autoGainControl, true);
+
+  // 关闭 AI 降噪与门限并验证持久化
+  room.setAiNoiseSuppression(false);
+  assert.equal(room.aiNoiseSuppression.value, false);
+  assert.equal(storageMap.get('samewave:ai-denoise'), '0');
+
+  room.setNoiseGateThresholdDb(-38);
+  assert.equal(room.noiseGateThresholdDb.value, -38);
+  assert.equal(storageMap.get('samewave:noise-gate-db'), '-38');
+
+  // 超范围阈值自动钳制到 [-75, -20]
+  room.setNoiseGateThresholdDb(-100);
+  assert.equal(room.noiseGateThresholdDb.value, -75);
+
+  room.setNoiseGateEnabled(false);
+  assert.equal(room.noiseGateEnabled.value, false);
+  assert.equal(storageMap.get('samewave:noise-gate'), '0');
+
+  // 关闭 AGC 会以 autoGainControl: false 重新采集并热替换发送轨
+  assert.equal(await room.setAutoGainControl(false), true);
+  assert.equal(room.autoGainControl.value, false);
+  assert.equal(storageMap.get('samewave:auto-gain'), '0');
+  assert.equal(capturedConstraints[1]?.audio?.autoGainControl, false);
+  assert.equal(replaceTrack.mock.callCount(), 1);
+  assert.equal(replaceTrack.mock.calls[0].arguments[0], track2);
+  assert.equal(track1.stop.mock.callCount(), 1);
+
+  room.leave();
+  assert.equal(track2.stop.mock.callCount(), 1);
+});
