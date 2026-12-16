@@ -1,10 +1,14 @@
 import type { IceServerConfig, SignalData } from '@samewave/shared';
 import {
+  DEFAULT_SCREEN_CONTENT_MODE,
   DEFAULT_SCREEN_QUALITY_ID,
   getScreenQualityPreset,
 } from './screenShareQuality';
-import type { ScreenShareQualityPreset } from './screenShareQuality';
-import type { PeerRoute } from './types';
+import type {
+  ScreenShareContentMode,
+  ScreenShareQualityPreset,
+} from './screenShareQuality';
+import type { PeerRoute, VideoLimitationReason } from './types';
 
 export interface PeerStatsSnapshot {
   route: PeerRoute;
@@ -12,6 +16,45 @@ export interface PeerStatsSnapshot {
   sendKbps: number | null;
   recvKbps: number | null;
   packetLossPercent: number | null;
+  videoCodec: string | null;
+  videoWidth: number | null;
+  videoHeight: number | null;
+  videoFps: number | null;
+  videoEncoder: string | null;
+  videoLimitation: VideoLimitationReason;
+}
+
+const EMPTY_VIDEO_STATS = {
+  videoCodec: null,
+  videoWidth: null,
+  videoHeight: null,
+  videoFps: null,
+  videoEncoder: null,
+  videoLimitation: null as VideoLimitationReason,
+};
+
+function codecPriority(codec: RTCRtpCodec): number {
+  const mime = codec.mimeType.toLowerCase();
+  if (mime === 'video/h264') {
+    const fmtp = (codec.sdpFmtpLine ?? '').toLowerCase();
+    // 优先带 packetization-mode=1 的 H.264（更容易命中 NVENC / QuickSync / VideoToolbox 硬件编码）
+    return fmtp.includes('packetization-mode=1') ? 0 : 1;
+  }
+  if (mime === 'video/av1') return 2;
+  if (mime === 'video/vp9') return 3;
+  if (mime === 'video/vp8') return 4;
+  return 10;
+}
+
+function normalizeLimitation(value: unknown): VideoLimitationReason {
+  if (
+    value === 'none' ||
+    value === 'bandwidth' ||
+    value === 'cpu' ||
+    value === 'other'
+  )
+    return value;
+  return null;
 }
 
 interface PreviousStatsSample {
@@ -47,6 +90,8 @@ export class VoicePeer {
   private screenQuality: ScreenShareQualityPreset = getScreenQualityPreset(
     DEFAULT_SCREEN_QUALITY_ID,
   );
+  private screenContentMode: ScreenShareContentMode =
+    DEFAULT_SCREEN_CONTENT_MODE;
   private voiceAudioTrackId: string | null = null;
   private makingOffer = false;
   private ignoreOffer = false;
@@ -269,7 +314,35 @@ export class VoicePeer {
     }
   }
 
+  private preferHardwareVideoCodec(sender: RTCRtpSender) {
+    if (
+      typeof RTCRtpSender === 'undefined' ||
+      typeof RTCRtpSender.getCapabilities !== 'function' ||
+      typeof this.pc.getTransceivers !== 'function'
+    )
+      return;
+    const transceiver = this.pc
+      .getTransceivers()
+      .find((item) => item.sender === sender);
+    if (!transceiver || typeof transceiver.setCodecPreferences !== 'function')
+      return;
+    try {
+      const capabilities = RTCRtpSender.getCapabilities('video');
+      if (!capabilities?.codecs?.length) return;
+      const ordered = [...capabilities.codecs].sort(
+        (a, b) => codecPriority(a) - codecPriority(b),
+      );
+      transceiver.setCodecPreferences(ordered);
+    } catch {
+      /* 忽略旧浏览器或受限环境不支持自定义编码顺序的异常。 */
+    }
+  }
+
   private applyScreenBitrate() {
+    const degradationPreference: RTCDegradationPreference =
+      this.screenContentMode === 'motion'
+        ? 'maintain-framerate'
+        : 'maintain-resolution';
     for (const sender of this.screenSenders) {
       if (
         sender.track?.kind !== 'video' ||
@@ -286,6 +359,7 @@ export class VoicePeer {
           maxFramerate: this.screenQuality.frameRate,
         };
         params.encodings = encodings;
+        params.degradationPreference = degradationPreference;
         void sender.setParameters(params).catch(() => {});
       } catch {
         /* 部分浏览器不支持动态写入码率参数，按默认自适应处理。 */
@@ -293,16 +367,22 @@ export class VoicePeer {
     }
   }
 
-  setScreenQuality(quality: ScreenShareQualityPreset) {
+  setScreenQuality(
+    quality: ScreenShareQualityPreset,
+    contentMode: ScreenShareContentMode = this.screenContentMode,
+  ) {
     this.screenQuality = quality;
+    this.screenContentMode = contentMode;
     if (!this.closed && this.screenSenders.length) this.applyScreenBitrate();
   }
 
   setScreenStream(
     stream: MediaStream | null,
     quality: ScreenShareQualityPreset = this.screenQuality,
+    contentMode: ScreenShareContentMode = this.screenContentMode,
   ) {
     this.screenQuality = quality;
+    this.screenContentMode = contentMode;
     if (this.closed || this.screenStream === stream) {
       if (!this.closed && this.screenSenders.length) this.applyScreenBitrate();
       return;
@@ -319,7 +399,10 @@ export class VoicePeer {
     if (!stream) return;
     for (const track of stream.getTracks()) {
       const sender = this.pc.addTrack(track, stream);
-      if (sender) this.screenSenders.push(sender);
+      if (sender) {
+        this.screenSenders.push(sender);
+        if (track.kind === 'video') this.preferHardwareVideoCodec(sender);
+      }
     }
     this.applyScreenBitrate();
   }
@@ -353,6 +436,7 @@ export class VoicePeer {
         sendKbps: null,
         recvKbps: null,
         packetLossPercent: null,
+        ...EMPTY_VIDEO_STATS,
       };
     }
     try {
@@ -362,6 +446,20 @@ export class VoicePeer {
       let bytesReceived: number | null = null;
       let packetsReceived: number | null = null;
       let packetsLost: number | null = null;
+      let videoCodec: string | null = null;
+      let videoWidth: number | null = null;
+      let videoHeight: number | null = null;
+      let videoFps: number | null = null;
+      let videoEncoder: string | null = null;
+      let videoLimitation: VideoLimitationReason = null;
+
+      const extractCodecName = (codecId: unknown): string | null => {
+        if (typeof codecId !== 'string') return null;
+        const codecReport = stats.get(codecId) as
+          (RTCStats & { mimeType?: string }) | undefined;
+        if (!codecReport?.mimeType) return null;
+        return codecReport.mimeType.replace(/^video\//iu, '').toUpperCase();
+      };
 
       stats.forEach((report) => {
         if (report.type === 'transport' && report.selectedCandidatePairId)
@@ -370,8 +468,38 @@ export class VoicePeer {
           report.type === 'outbound-rtp' &&
           (report.kind === 'audio' || report.kind === 'video') &&
           typeof report.bytesSent === 'number'
-        )
+        ) {
           bytesSent = (bytesSent ?? 0) + report.bytesSent;
+          if (
+            this.screenStream !== null &&
+            report.kind === 'video' &&
+            (report.bytesSent > 0 ||
+              (typeof report.framesPerSecond === 'number' &&
+                report.framesPerSecond > 0))
+          ) {
+            videoCodec = extractCodecName(report.codecId) ?? videoCodec;
+            if (typeof report.frameWidth === 'number' && report.frameWidth > 0)
+              videoWidth = report.frameWidth;
+            if (
+              typeof report.frameHeight === 'number' &&
+              report.frameHeight > 0
+            )
+              videoHeight = report.frameHeight;
+            if (
+              typeof report.framesPerSecond === 'number' &&
+              Number.isFinite(report.framesPerSecond)
+            )
+              videoFps = Math.round(report.framesPerSecond);
+            if (
+              typeof report.encoderImplementation === 'string' &&
+              report.encoderImplementation
+            )
+              videoEncoder = report.encoderImplementation;
+            videoLimitation =
+              normalizeLimitation(report.qualityLimitationReason) ??
+              videoLimitation;
+          }
+        }
         if (
           report.type === 'inbound-rtp' &&
           (report.kind === 'audio' || report.kind === 'video')
@@ -382,6 +510,33 @@ export class VoicePeer {
             packetsReceived = (packetsReceived ?? 0) + report.packetsReceived;
           if (typeof report.packetsLost === 'number')
             packetsLost = (packetsLost ?? 0) + report.packetsLost;
+          if (
+            report.kind === 'video' &&
+            videoFps === null &&
+            ((typeof report.bytesReceived === 'number' &&
+              report.bytesReceived > 0) ||
+              (typeof report.framesPerSecond === 'number' &&
+                report.framesPerSecond > 0))
+          ) {
+            videoCodec = extractCodecName(report.codecId) ?? videoCodec;
+            if (typeof report.frameWidth === 'number' && report.frameWidth > 0)
+              videoWidth = report.frameWidth;
+            if (
+              typeof report.frameHeight === 'number' &&
+              report.frameHeight > 0
+            )
+              videoHeight = report.frameHeight;
+            if (
+              typeof report.framesPerSecond === 'number' &&
+              Number.isFinite(report.framesPerSecond)
+            )
+              videoFps = Math.round(report.framesPerSecond);
+            if (
+              typeof report.decoderImplementation === 'string' &&
+              report.decoderImplementation
+            )
+              videoEncoder = report.decoderImplementation;
+          }
         }
       });
       if (!pair)
@@ -466,7 +621,19 @@ export class VoicePeer {
         packetsReceived,
         packetsLost,
       };
-      return { route, rttMs, sendKbps, recvKbps, packetLossPercent };
+      return {
+        route,
+        rttMs,
+        sendKbps,
+        recvKbps,
+        packetLossPercent,
+        videoCodec,
+        videoWidth,
+        videoHeight,
+        videoFps,
+        videoEncoder,
+        videoLimitation,
+      };
     } catch {
       return {
         route: 'unknown',
@@ -474,6 +641,7 @@ export class VoicePeer {
         sendKbps: null,
         recvKbps: null,
         packetLossPercent: null,
+        ...EMPTY_VIDEO_STATS,
       };
     }
   }

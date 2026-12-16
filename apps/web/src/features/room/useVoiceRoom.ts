@@ -54,10 +54,15 @@ import { loadForceRelay, saveForceRelay } from '../profile/relayStorage';
 import type { MicAudioProcessor } from './micAudioProcessor';
 import {
   getScreenQualityPreset,
+  loadScreenContentMode,
   loadScreenQuality,
+  saveScreenContentMode,
   saveScreenQuality,
 } from './screenShareQuality';
-import type { ScreenShareQualityId } from './screenShareQuality';
+import type {
+  ScreenShareContentMode,
+  ScreenShareQualityId,
+} from './screenShareQuality';
 import { disposeRoomSound, playRoomSound } from './soundEffects';
 import type { RoomSoundCue } from './soundEffects';
 import type {
@@ -66,6 +71,8 @@ import type {
   PeerRoute,
   RoomMember,
   SharingState,
+  VideoLimitationReason,
+  VideoStatsSummary,
 } from './types';
 import { VoicePeer } from './VoicePeer';
 import { requestMicrophone } from './requestMicrophone';
@@ -77,6 +84,12 @@ interface PeerState {
   sendKbps: number | null;
   recvKbps: number | null;
   packetLossPercent: number | null;
+  videoCodec: string | null;
+  videoWidth: number | null;
+  videoHeight: number | null;
+  videoFps: number | null;
+  videoEncoder: string | null;
+  videoLimitation: VideoLimitationReason;
 }
 interface PeerEntry {
   peer: VoicePeer;
@@ -92,6 +105,12 @@ const emptyPeerState = (
   sendKbps: null,
   recvKbps: null,
   packetLossPercent: null,
+  videoCodec: null,
+  videoWidth: null,
+  videoHeight: null,
+  videoFps: null,
+  videoEncoder: null,
+  videoLimitation: null,
 });
 
 export function useVoiceRoom() {
@@ -133,6 +152,9 @@ export function useVoiceRoom() {
   const chatMessages = ref<ChatMessage[]>([]);
   const screenShare = ref<ScreenShareState | null>(null);
   const screenQuality = ref<ScreenShareQualityId>(loadScreenQuality());
+  const screenContentMode = ref<ScreenShareContentMode>(
+    loadScreenContentMode(),
+  );
   const localScreenStream = shallowRef<MediaStream | null>(null);
   const remoteScreenStream = shallowRef<MediaStream | null>(null);
   const watchingScreen = ref(false);
@@ -476,6 +498,7 @@ export function useVoiceRoom() {
       entry.peer.setScreenStream(
         sharingNow && watchers.has(id) ? localScreenStream.value : null,
         quality,
+        screenContentMode.value,
       );
     }
   }
@@ -1308,6 +1331,13 @@ export function useVoiceRoom() {
         notify('没有获取到屏幕视频画面，请重试。');
         return false;
       }
+      if ('contentHint' in videoTrack) {
+        try {
+          videoTrack.contentHint = screenContentMode.value;
+        } catch {
+          /* 忽略旧浏览器不支持设置 contentHint 的异常。 */
+        }
+      }
       localScreenStream.value = markRaw(stream);
       videoTrack.onended = () => {
         if (localScreenStream.value === stream) stopScreenShare();
@@ -1349,8 +1379,32 @@ export function useVoiceRoom() {
           /* 部分共享源不支持动态调整分辨率约束，仍应用新码率上限。 */
         }
       }
-      for (const entry of peers.values()) entry.peer.setScreenQuality(preset);
+      for (const entry of peers.values())
+        entry.peer.setScreenQuality(preset, screenContentMode.value);
       notify(`共享画质已切换为 ${preset.shortLabel}。`);
+    }
+  }
+  function setScreenContentMode(mode: ScreenShareContentMode) {
+    if (screenContentMode.value === mode) return;
+    screenContentMode.value = mode;
+    saveScreenContentMode(mode);
+    if (localScreenStream.value) {
+      const videoTrack = localScreenStream.value.getVideoTracks()[0];
+      if (videoTrack && 'contentHint' in videoTrack) {
+        try {
+          videoTrack.contentHint = mode;
+        } catch {
+          /* 忽略旧浏览器不支持动态设置 contentHint 的异常。 */
+        }
+      }
+      const preset = getScreenQualityPreset(screenQuality.value);
+      for (const entry of peers.values())
+        entry.peer.setScreenQuality(preset, mode);
+      notify(
+        mode === 'motion'
+          ? '已切换为流畅优先（保帧率，适合游戏画面）。'
+          : '已切换为清晰优先（保分辨率，适合看文字/PPT）。',
+      );
     }
   }
   function stopScreenShare(silent = false) {
@@ -1480,6 +1534,37 @@ export function useVoiceRoom() {
         ? 'P2P 直连'
         : '探测中';
 
+  const limitationLabel = (reason: VideoLimitationReason): string | null => {
+    if (reason === 'bandwidth') return '带宽受限';
+    if (reason === 'cpu') return 'CPU 受限';
+    if (reason === 'none') return '正常';
+    if (reason === 'other') return '受限';
+    return null;
+  };
+  const buildVideoStats = (info: PeerState): VideoStatsSummary | null => {
+    if (
+      info.videoFps === null &&
+      info.videoCodec === null &&
+      info.videoWidth === null
+    )
+      return null;
+    return {
+      codec: info.videoCodec,
+      width: info.videoWidth,
+      height: info.videoHeight,
+      fps: info.videoFps,
+      encoder: info.videoEncoder,
+      limitation: info.videoLimitation,
+      limitationLabel: limitationLabel(info.videoLimitation),
+    };
+  };
+  const isPeerVideoActive = (peerId: string): boolean => {
+    const share = screenShare.value;
+    if (!share) return false;
+    if (share.sharerId === selfId.value) return share.watchers.includes(peerId);
+    return share.sharerId === peerId && watchingScreen.value;
+  };
+
   const connectionDetails = computed<PeerConnectionDetail[]>(() =>
     participants.value
       .filter((member) => member.id !== selfId.value)
@@ -1497,6 +1582,7 @@ export function useVoiceRoom() {
           sendKbps: info.sendKbps,
           recvKbps: info.recvKbps,
           packetLossPercent: info.packetLossPercent,
+          video: isPeerVideoActive(member.id) ? buildVideoStats(info) : null,
         };
       }),
   );
@@ -1523,6 +1609,22 @@ export function useVoiceRoom() {
     if (sharingState.value === 'self') return localScreenStream.value;
     if (sharingState.value === 'friend' && watchingScreen.value)
       return remoteScreenStream.value;
+    return null;
+  });
+  const activeScreenStats = computed<VideoStatsSummary | null>(() => {
+    const share = screenShare.value;
+    if (!share) return null;
+    if (sharingState.value === 'friend' && watchingScreen.value) {
+      const info = peerStates.value[share.sharerId];
+      return info ? buildVideoStats(info) : null;
+    }
+    if (sharingState.value === 'self') {
+      for (const watcherId of share.watchers) {
+        const info = peerStates.value[watcherId];
+        const summary = info ? buildVideoStats(info) : null;
+        if (summary) return summary;
+      }
+    }
     return null;
   });
   const canScreenShare = computed(
@@ -1651,11 +1753,13 @@ export function useVoiceRoom() {
     chatMessages,
     screenShare,
     screenQuality,
+    screenContentMode,
     sharingState,
     sharerName,
     screenWatcherCount,
     watchingScreen,
     activeScreenStream,
+    activeScreenStats,
     canScreenShare,
     selfId,
     signalState,
@@ -1684,6 +1788,7 @@ export function useVoiceRoom() {
     sendChatMessage,
     startScreenShare,
     setScreenQuality,
+    setScreenContentMode,
     stopScreenShare,
     watchScreenShare,
     stopWatchingScreen,

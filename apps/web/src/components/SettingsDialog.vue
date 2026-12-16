@@ -8,7 +8,10 @@ import {
 } from '../features/profile/audioStorage';
 import type { VoiceInputMode } from '../features/profile/audioStorage';
 import { SCREEN_SHARE_QUALITY_PRESETS } from '../features/room/screenShareQuality';
-import type { ScreenShareQualityId } from '../features/room/screenShareQuality';
+import type {
+  ScreenShareContentMode,
+  ScreenShareQualityId,
+} from '../features/room/screenShareQuality';
 import type {
   AudioDeviceOption,
   PeerConnectionDetail,
@@ -33,6 +36,7 @@ const props = defineProps<{
   micHardwareMuted: boolean;
   localInputLevel: number;
   screenQuality: ScreenShareQualityId;
+  screenContentMode: ScreenShareContentMode;
   forceRelay: boolean;
   hasRelayConnection: boolean;
   connectionDetails: PeerConnectionDetail[];
@@ -51,6 +55,7 @@ const emit = defineEmits<{
   setNoiseGateThresholdDb: [db: number];
   setAutoGainControl: [enabled: boolean];
   setScreenQuality: [id: ScreenShareQualityId];
+  setScreenContentMode: [mode: ScreenShareContentMode];
   setForceRelay: [enabled: boolean];
   startPreview: [];
   stopPreview: [];
@@ -381,9 +386,35 @@ onBeforeUnmount(() => {
         </select>
         <AppIcon class="select-chevron" name="chevron" :size="16" />
       </div>
-      <p class="mic-active-caption">
-        默认 1080p 30 帧；共享中也可直接切换，多人观看或走中继时可降到 720p
-        省流量。
+      <div
+        class="segmented-control screen-mode-control"
+        role="radiogroup"
+        aria-label="屏幕共享优化策略"
+      >
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'is-active': screenContentMode === 'motion' }"
+          role="radio"
+          :aria-checked="screenContentMode === 'motion'"
+          @click="emit('setScreenContentMode', 'motion')"
+        >
+          流畅优先（游戏，保帧率）
+        </button>
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'is-active': screenContentMode === 'detail' }"
+          role="radio"
+          :aria-checked="screenContentMode === 'detail'"
+          @click="emit('setScreenContentMode', 'detail')"
+        >
+          清晰优先（文字/PPT）
+        </button>
+      </div>
+      <p class="screen-quality-note">
+        默认 1080p 30 帧 + 流畅优先，并优先协商 H.264
+        硬件编码；异地带宽波动时优先保帧率，多人看画面或走中继可降到 720p。
       </p>
     </section>
 
@@ -434,6 +465,32 @@ onBeforeUnmount(() => {
             <span>发送 {{ formatMetric(item.sendKbps, 'kbps') }}</span>
             <span>接收 {{ formatMetric(item.recvKbps, 'kbps') }}</span>
             <span>丢包 {{ formatMetric(item.packetLossPercent, '%') }}</span>
+          </div>
+          <div v-if="item.video" class="stats-video-row">
+            <span class="stats-video-label">共享画面</span>
+            <span v-if="item.video.width && item.video.height">
+              {{ item.video.width }}×{{ item.video.height }}
+            </span>
+            <span v-if="item.video.fps !== null">{{ item.video.fps }} fps</span>
+            <span
+              v-if="item.video.codec"
+              :title="
+                item.video.encoder ? `编解码：${item.video.encoder}` : undefined
+              "
+            >
+              {{ item.video.codec }}
+            </span>
+            <span
+              v-if="item.video.limitationLabel"
+              class="stats-video-limit"
+              :class="{
+                'is-warn':
+                  item.video.limitation === 'bandwidth' ||
+                  item.video.limitation === 'cpu',
+              }"
+            >
+              {{ item.video.limitationLabel }}
+            </span>
           </div>
         </li>
       </ul>

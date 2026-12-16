@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, toRaw, watch } from 'vue';
 import { SCREEN_SHARE_QUALITY_PRESETS } from '../features/room/screenShareQuality';
-import type { ScreenShareQualityId } from '../features/room/screenShareQuality';
+import type {
+  ScreenShareContentMode,
+  ScreenShareQualityId,
+} from '../features/room/screenShareQuality';
+import type { VideoStatsSummary } from '../features/room/types';
 import AppIcon from './AppIcon.vue';
 
 const props = defineProps<{
@@ -12,12 +16,15 @@ const props = defineProps<{
   watcherCount: number;
   deafened: boolean;
   screenQuality: ScreenShareQualityId;
+  screenContentMode: ScreenShareContentMode;
+  videoStats: VideoStatsSummary | null;
 }>();
 
 const emit = defineEmits<{
   stopSharing: [];
   stopWatching: [];
   setQuality: [id: ScreenShareQualityId];
+  setContentMode: [mode: ScreenShareContentMode];
 }>();
 
 const containerEl = ref<HTMLElement | null>(null);
@@ -33,6 +40,22 @@ const effectiveMuted = computed(
     props.deafened ||
     videoMuted.value ||
     videoVolume.value <= 0,
+);
+
+const videoStatsText = computed(() => {
+  const stats = props.videoStats;
+  if (!stats) return '';
+  const parts: string[] = [];
+  if (stats.height) parts.push(`${stats.height}p`);
+  if (stats.fps !== null) parts.push(`${stats.fps} fps`);
+  if (stats.codec) parts.push(stats.codec);
+  return parts.join(' · ');
+});
+
+const showLimitationWarning = computed(
+  () =>
+    props.videoStats?.limitation === 'bandwidth' ||
+    props.videoStats?.limitation === 'cpu',
 );
 
 function handleTrackUnmute() {
@@ -112,9 +135,47 @@ onBeforeUnmount(() => {
         <span class="screen-meta-pill">
           {{ watcherCount }} 人观看中{{ hasAudio ? ' · 含声音' : '' }}
         </span>
+        <span
+          v-if="videoStatsText"
+          class="screen-stats-pill"
+          :title="
+            videoStats?.encoder
+              ? `${isSelf ? '编码器' : '解码器'}：${videoStats.encoder}`
+              : '实时视频流统计'
+          "
+        >
+          {{ videoStatsText }}
+        </span>
+        <span
+          v-if="showLimitationWarning && videoStats?.limitationLabel"
+          class="screen-limit-pill"
+          title="WebRTC 检测到当前上行带宽或编码负载受限，正在自动降级"
+        >
+          {{ videoStats.limitationLabel }}
+        </span>
       </div>
 
       <div class="screen-theater-actions">
+        <button
+          v-if="isSelf"
+          type="button"
+          class="screen-mode-btn"
+          :class="{ 'is-motion': screenContentMode === 'motion' }"
+          :title="
+            screenContentMode === 'motion'
+              ? '当前流畅优先（保帧率，适合游戏）；点击切为清晰优先'
+              : '当前清晰优先（保分辨率，适合文字/PPT）；点击切为流畅优先'
+          "
+          @click="
+            emit(
+              'setContentMode',
+              screenContentMode === 'motion' ? 'detail' : 'motion',
+            )
+          "
+        >
+          {{ screenContentMode === 'motion' ? '流畅优先' : '清晰优先' }}
+        </button>
+
         <div v-if="isSelf" class="screen-quality-wrap">
           <select
             class="screen-quality-select"

@@ -253,11 +253,13 @@ onBeforeUnmount(() => {
           :local-input-level="room.localInputLevel.value"
           :screen-share="room.screenShare.value"
           :screen-quality="room.screenQuality.value"
+          :screen-content-mode="room.screenContentMode.value"
           :sharing-state="room.sharingState.value"
           :sharer-name="room.sharerName.value"
           :screen-watcher-count="room.screenWatcherCount.value"
           :watching-screen="room.watchingScreen.value"
           :active-screen-stream="room.activeScreenStream.value"
+          :active-screen-stats="room.activeScreenStats.value"
           @join="requestJoin"
           @copy-link="copyRoomLink"
           @set-peer-volume="room.setPeerVolume"
@@ -266,6 +268,7 @@ onBeforeUnmount(() => {
           @stop-watching="room.stopWatchingScreen"
           @stop-sharing="room.stopScreenShare"
           @set-screen-quality="room.setScreenQuality"
+          @set-screen-content-mode="room.setScreenContentMode"
         />
 
         <VoiceControls
@@ -444,6 +447,7 @@ onBeforeUnmount(() => {
       :mic-hardware-muted="room.micHardwareMuted.value"
       :local-input-level="room.localInputLevel.value"
       :screen-quality="room.screenQuality.value"
+      :screen-content-mode="room.screenContentMode.value"
       :force-relay="room.forceRelay.value"
       :has-relay-connection="room.hasRelayConnection.value"
       :connection-details="room.connectionDetails.value"
@@ -459,6 +463,7 @@ onBeforeUnmount(() => {
       @set-noise-gate-threshold-db="room.setNoiseGateThresholdDb"
       @set-auto-gain-control="room.setAutoGainControl"
       @set-screen-quality="room.setScreenQuality"
+      @set-screen-content-mode="room.setScreenContentMode"
       @set-force-relay="room.setForceRelay"
       @start-preview="room.startMicPreview"
       @stop-preview="room.stopMicPreview"

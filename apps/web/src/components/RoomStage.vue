@@ -5,8 +5,15 @@ import AppIcon from './AppIcon.vue';
 import MemberTile from './MemberTile.vue';
 import ScreenShareView from './ScreenShareView.vue';
 import { ROOM_CAPACITY } from '../features/room/config';
-import type { ScreenShareQualityId } from '../features/room/screenShareQuality';
-import type { RoomMember, SharingState } from '../features/room/types';
+import type {
+  ScreenShareContentMode,
+  ScreenShareQualityId,
+} from '../features/room/screenShareQuality';
+import type {
+  RoomMember,
+  SharingState,
+  VideoStatsSummary,
+} from '../features/room/types';
 
 const props = defineProps<{
   members: RoomMember[];
@@ -18,11 +25,13 @@ const props = defineProps<{
   localInputLevel: number;
   screenShare: ScreenShareState | null;
   screenQuality: ScreenShareQualityId;
+  screenContentMode: ScreenShareContentMode;
   sharingState: SharingState;
   sharerName: string;
   screenWatcherCount: number;
   watchingScreen: boolean;
   activeScreenStream: MediaStream | null;
+  activeScreenStats: VideoStatsSummary | null;
 }>();
 
 const emit = defineEmits<{
@@ -34,6 +43,7 @@ const emit = defineEmits<{
   stopWatching: [];
   stopSharing: [];
   setScreenQuality: [id: ScreenShareQualityId];
+  setScreenContentMode: [mode: ScreenShareContentMode];
 }>();
 
 const showTheater = computed(
@@ -124,9 +134,12 @@ const gridLayoutClass = computed(() => {
         :watcher-count="screenWatcherCount"
         :deafened="deafened"
         :screen-quality="screenQuality"
+        :screen-content-mode="screenContentMode"
+        :video-stats="activeScreenStats"
         @stop-sharing="emit('stopSharing')"
         @stop-watching="emit('stopWatching')"
         @set-quality="(id) => emit('setScreenQuality', id)"
+        @set-content-mode="(mode) => emit('setScreenContentMode', mode)"
       />
       <ul class="member-strip" aria-label="房间成员">
         <li

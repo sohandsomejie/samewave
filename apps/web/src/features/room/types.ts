@@ -1,10 +1,22 @@
 export type PreviewScenario = 'friends' | 'empty' | 'sharing' | 'reconnecting';
 export type SharingState = 'none' | 'self' | 'friend';
 export type PeerRoute = 'direct' | 'relay' | 'unknown';
+export type VideoLimitationReason =
+  'none' | 'bandwidth' | 'cpu' | 'other' | null;
 
 export interface AudioDeviceOption {
   deviceId: string;
   label: string;
+}
+
+export interface VideoStatsSummary {
+  codec: string | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  encoder: string | null;
+  limitation: VideoLimitationReason;
+  limitationLabel: string | null;
 }
 
 export interface PeerConnectionDetail {
@@ -18,6 +30,7 @@ export interface PeerConnectionDetail {
   sendKbps: number | null;
   recvKbps: number | null;
   packetLossPercent: number | null;
+  video: VideoStatsSummary | null;
 }
 
 export interface RoomMember {

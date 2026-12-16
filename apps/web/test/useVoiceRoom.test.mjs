@@ -93,6 +93,7 @@ function mountRoom(t, getUserMedia, options = {}) {
   replace('WebSocket', Socket);
   if (options.RTCPeerConnection)
     replace('RTCPeerConnection', options.RTCPeerConnection);
+  if (options.RTCRtpSender) replace('RTCRtpSender', options.RTCRtpSender);
   if (options.Audio) replace('Audio', options.Audio);
   const renderer = createRenderer({
     createElement: () => ({}),
@@ -482,6 +483,7 @@ test('屏幕共享仅向主动观看的成员推流并限制码率，停止观�
   const screenVideoTrack = {
     kind: 'video',
     enabled: true,
+    contentHint: '',
     onended: null,
     applyConstraints: t.mock.fn(async () => {}),
     stop: t.mock.fn(),
@@ -499,9 +501,31 @@ test('屏幕共享仅向主动观看的成员推流并限制码率，停止观�
   const addedTracks = [];
   const removedSenders = [];
   const appliedParams = [];
+  const codecPreferencesCalls = [];
+  const FakeRTCRtpSender = {
+    getCapabilities: (kind) =>
+      kind === 'video'
+        ? {
+            codecs: [
+              { mimeType: 'video/VP8' },
+              { mimeType: 'video/VP9' },
+              {
+                mimeType: 'video/H264',
+                sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=0',
+              },
+              {
+                mimeType: 'video/H264',
+                sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1',
+              },
+              { mimeType: 'video/rtx' },
+            ],
+          }
+        : null,
+  };
   class FakePeerConnection {
     connectionState = 'connected';
     signalingState = 'stable';
+    transceivers = [];
     addTrack(track) {
       const sender = {
         track,
@@ -510,8 +534,17 @@ test('屏幕共享仅向主动观看的成员推流并限制码率，停止观�
           appliedParams.push(params);
         },
       };
+      this.transceivers.push({
+        sender,
+        setCodecPreferences: (codecs) => {
+          codecPreferencesCalls.push(codecs);
+        },
+      });
       addedTracks.push(track);
       return sender;
+    }
+    getTransceivers() {
+      return this.transceivers;
     }
     removeTrack(sender) {
       removedSenders.push(sender);
@@ -529,20 +562,27 @@ test('屏幕共享仅向主动观看的成员推流并限制码率，停止观�
     }
   }
 
-  const { room, sentMessages, socket } = mountRoom(t, getUserMedia, {
-    otherMembers: [
-      { id: 'peer-1', nickname: '好友A', muted: false, speaking: false },
-    ],
-    RTCPeerConnection: FakePeerConnection,
-    Audio: FakeAudio,
-  });
+  const { room, sentMessages, storageMap, socket } = mountRoom(
+    t,
+    getUserMedia,
+    {
+      otherMembers: [
+        { id: 'peer-1', nickname: '好友A', muted: false, speaking: false },
+      ],
+      RTCPeerConnection: FakePeerConnection,
+      RTCRtpSender: FakeRTCRtpSender,
+      Audio: FakeAudio,
+    },
+  );
   globalThis.navigator.mediaDevices.getDisplayMedia = getDisplayMedia;
 
   assert.equal(await room.join('主播', false), true);
   assert.equal(addedTracks.length, 1); // 初始仅语音轨道
 
-  // 开始共享：未有人观看前不向 peer-1 发送视频轨道
+  // 开始共享：默认流畅优先（motion），未有人观看前不向 peer-1 发送视频轨道
+  assert.equal(room.screenContentMode.value, 'motion');
   assert.equal(await room.startScreenShare(), true);
+  assert.equal(screenVideoTrack.contentHint, 'motion');
   assert.deepEqual(sentMessages.at(-1), {
     type: 'share-start',
     hasAudio: false,
@@ -557,7 +597,7 @@ test('屏幕共享仅向主动观看的成员推流并限制码率，停止观�
   });
   assert.equal(addedTracks.length, 1);
 
-  // peer-1 点击观看 -> 默认 1080p 30fps（4Mbps / 30fps）向 peer-1 推视频轨道
+  // peer-1 点击观看 -> 默认 1080p 30fps（3.5Mbps / 30fps / maintain-framerate）并优先协商 H.264 硬件编码
   socket().receive({
     type: 'room',
     room: {
@@ -569,15 +609,34 @@ test('屏幕共享仅向主动观看的成员推流并限制码率，停止观�
   assert.equal(room.screenQuality.value, '1080p30');
   assert.equal(addedTracks.length, 2);
   assert.equal(addedTracks[1], screenVideoTrack);
-  assert.equal(appliedParams[0]?.encodings?.[0]?.maxBitrate, 4_000_000);
+  assert.equal(codecPreferencesCalls.length, 1);
+  assert.equal(codecPreferencesCalls[0][0].mimeType, 'video/H264');
+  assert.match(codecPreferencesCalls[0][0].sdpFmtpLine, /packetization-mode=1/);
+  assert.equal(codecPreferencesCalls[0].at(-1).mimeType, 'video/rtx');
+  assert.equal(appliedParams[0]?.encodings?.[0]?.maxBitrate, 3_500_000);
   assert.equal(appliedParams[0]?.encodings?.[0]?.maxFramerate, 30);
+  assert.equal(appliedParams[0]?.degradationPreference, 'maintain-framerate');
+
+  // 共享中热切换为清晰优先（detail） -> 更新 contentHint、degradationPreference 并持久化
+  room.setScreenContentMode('detail');
+  assert.equal(room.screenContentMode.value, 'detail');
+  assert.equal(screenVideoTrack.contentHint, 'detail');
+  assert.equal(storageMap.get('samewave:screen-mode'), 'detail');
+  assert.equal(
+    appliedParams.at(-1)?.degradationPreference,
+    'maintain-resolution',
+  );
 
   // 共享中热切换画质为 720p 15fps -> 应用新约束与码率上限并持久化
   await room.setScreenQuality('720p15');
   assert.equal(room.screenQuality.value, '720p15');
   assert.equal(screenVideoTrack.applyConstraints.mock.callCount(), 1);
-  assert.equal(appliedParams.at(-1)?.encodings?.[0]?.maxBitrate, 1_500_000);
+  assert.equal(appliedParams.at(-1)?.encodings?.[0]?.maxBitrate, 1_200_000);
   assert.equal(appliedParams.at(-1)?.encodings?.[0]?.maxFramerate, 15);
+  assert.equal(
+    appliedParams.at(-1)?.degradationPreference,
+    'maintain-resolution',
+  );
 
   // peer-1 停止观看 -> 移除视频 sender，不停止本地采集与语音
   socket().receive({

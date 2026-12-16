@@ -1,4 +1,5 @@
 export type ScreenShareQualityId = '720p15' | '720p30' | '1080p30' | '1080p60';
+export type ScreenShareContentMode = 'motion' | 'detail';
 
 export interface ScreenShareQualityPreset {
   id: ScreenShareQualityId;
@@ -11,6 +12,7 @@ export interface ScreenShareQualityPreset {
 }
 
 export const DEFAULT_SCREEN_QUALITY_ID: ScreenShareQualityId = '1080p30';
+export const DEFAULT_SCREEN_CONTENT_MODE: ScreenShareContentMode = 'motion';
 
 export const SCREEN_SHARE_QUALITY_PRESETS: readonly ScreenShareQualityPreset[] =
   [
@@ -21,7 +23,7 @@ export const SCREEN_SHARE_QUALITY_PRESETS: readonly ScreenShareQualityPreset[] =
       width: 1280,
       height: 720,
       frameRate: 15,
-      maxBitrateBps: 1_500_000,
+      maxBitrateBps: 1_200_000,
     },
     {
       id: '720p30',
@@ -30,7 +32,7 @@ export const SCREEN_SHARE_QUALITY_PRESETS: readonly ScreenShareQualityPreset[] =
       width: 1280,
       height: 720,
       frameRate: 30,
-      maxBitrateBps: 2_500_000,
+      maxBitrateBps: 2_200_000,
     },
     {
       id: '1080p30',
@@ -39,7 +41,7 @@ export const SCREEN_SHARE_QUALITY_PRESETS: readonly ScreenShareQualityPreset[] =
       width: 1920,
       height: 1080,
       frameRate: 30,
-      maxBitrateBps: 4_000_000,
+      maxBitrateBps: 3_500_000,
     },
     {
       id: '1080p60',
@@ -48,11 +50,12 @@ export const SCREEN_SHARE_QUALITY_PRESETS: readonly ScreenShareQualityPreset[] =
       width: 1920,
       height: 1080,
       frameRate: 60,
-      maxBitrateBps: 6_000_000,
+      maxBitrateBps: 5_500_000,
     },
   ];
 
 export const SCREEN_QUALITY_STORAGE_KEY = 'samewave:screen-quality';
+export const SCREEN_MODE_STORAGE_KEY = 'samewave:screen-mode';
 
 type PreferenceStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -96,6 +99,33 @@ export function saveScreenQuality(
     if (id === DEFAULT_SCREEN_QUALITY_ID)
       storage.removeItem(SCREEN_QUALITY_STORAGE_KEY);
     else storage.setItem(SCREEN_QUALITY_STORAGE_KEY, id);
+  } catch {
+    /* 忽略受限存储环境的写入异常。 */
+  }
+}
+
+export function loadScreenContentMode(
+  storage = browserStorage(),
+): ScreenShareContentMode {
+  if (!storage) return DEFAULT_SCREEN_CONTENT_MODE;
+  try {
+    return storage.getItem(SCREEN_MODE_STORAGE_KEY) === 'detail'
+      ? 'detail'
+      : 'motion';
+  } catch {
+    return DEFAULT_SCREEN_CONTENT_MODE;
+  }
+}
+
+export function saveScreenContentMode(
+  mode: ScreenShareContentMode,
+  storage = browserStorage(),
+): void {
+  if (!storage) return;
+  try {
+    if (mode === DEFAULT_SCREEN_CONTENT_MODE)
+      storage.removeItem(SCREEN_MODE_STORAGE_KEY);
+    else storage.setItem(SCREEN_MODE_STORAGE_KEY, mode);
   } catch {
     /* 忽略受限存储环境的写入异常。 */
   }
